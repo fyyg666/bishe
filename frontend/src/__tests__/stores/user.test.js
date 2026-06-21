@@ -127,6 +127,22 @@ describe('useUserStore', () => {
 
       expect(store.userInfo).toEqual({ id: 3, username: 'u3', role: 'READER' })
     })
+
+    // ===== 2026-06-01 Low 修复回归测试 =====
+    // 修复点：移除 login() 中无意义的 try/catch 重抛，错误应直接向上传播
+    it('should propagate error when apiLogin rejects (no try/catch swallowing)', async () => {
+      const loginError = new Error('网络错误')
+      apiLogin.mockRejectedValue(loginError)
+
+      // login 不应吞掉错误，调用方应能捕获到原始错误
+      await expect(store.login({ username: 'u', password: 'p' }))
+        .rejects.toThrow('网络错误')
+      // 登录失败时不应设置 token 或 userInfo
+      expect(store.token).toBe('')
+      expect(store.userInfo).toBeNull()
+      // 不应调用 setAuthToken（登录未成功）
+      expect(setAuthToken).not.toHaveBeenCalled()
+    })
   })
 
   describe('logout action', () => {

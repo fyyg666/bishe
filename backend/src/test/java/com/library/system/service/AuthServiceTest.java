@@ -83,6 +83,9 @@ class AuthServiceTest extends BaseTest {
         registerRequest.setRealName("新用户");
         registerRequest.setPhone("13800138000");
         registerRequest.setEmail("new@test.com");
+        // FIXED: register() 现已强制校验验证码，fixture 必须提供有效验证码
+        registerRequest.setCaptchaKey("test-captcha-key");
+        registerRequest.setCaptchaCode("1234");
     }
 
     @Nested
@@ -198,6 +201,8 @@ class AuthServiceTest extends BaseTest {
             assertEquals("encoded-new-password", savedUser.getPassword());
             assertEquals("READER", savedUser.getRole());
             assertEquals(100, savedUser.getCreditScore());
+            // 验证码使用后应一次性删除
+            verify(redisTemplate).delete("captcha:test-captcha-key");
         }
 
         @Test
@@ -205,7 +210,62 @@ class AuthServiceTest extends BaseTest {
         void register_withDuplicateUsername_shouldThrowException() {
             when(userMapper.selectCount(any())).thenReturn(1L);
 
-            assertThrows(BusinessException.class, () -> authService.register(registerRequest));
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            // 必须是"用户名已存在"而非验证码错误，证明校验顺序正确
+            assertTrue(ex.getMessage().contains("用户名已存在"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("缺少验证码Key - 应抛出验证码不能为空异常，不查询用户名")
+        void register_withoutCaptchaKey_shouldThrowAndSkipUsernameCheck() {
+            registerRequest.setCaptchaKey(null);
+            registerRequest.setCaptchaCode("1234");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            // 验证码缺失时应快速失败，不应继续查询用户名或插入
+            verify(userMapper, never()).selectCount(any());
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("缺少验证码Code - 应抛出验证码不能为空异常")
+        void register_withoutCaptchaCode_shouldThrow() {
+            registerRequest.setCaptchaKey("test-captcha-key");
+            registerRequest.setCaptchaCode("");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码已过期 - 应抛出异常并提示重新获取")
+        void register_withExpiredCaptcha_shouldThrow() {
+            registerRequest.setCaptchaKey("expired-key");
+            registerRequest.setCaptchaCode("1234");
+            // Redis 中无此 key 模拟过期
+            when(redisTemplate.opsForValue().get("captcha:expired-key")).thenReturn(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码已过期"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码错误 - 应抛出异常且不创建用户")
+        void register_withWrongCaptcha_shouldThrow() {
+            registerRequest.setCaptchaKey("test-captcha-key");
+            registerRequest.setCaptchaCode("9999"); // 与 Redis 中的 "1234" 不匹配
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码错误"));
             verify(userMapper, never()).insert(any());
         }
     }

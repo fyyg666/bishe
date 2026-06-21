@@ -272,6 +272,70 @@ class ReaderServiceTest extends BaseTest {
             assertThrows(ResourceNotFoundException.class,
                     () -> readerService.resetPassword(999L));
         }
+
+        @Test
+        @DisplayName("resetPassword - 应使用 passwordEncoder 编码密码而非明文存储")
+        void resetPassword_shouldEncodePassword() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            // 模拟 encoder 行为：返回与输入不同的编码串
+            when(passwordEncoder.encode(org.mockito.ArgumentMatchers.anyString()))
+                    .thenReturn("encoded-random-password");
+
+            readerService.resetPassword(1L);
+
+            org.mockito.ArgumentCaptor<User> captor =
+                    org.mockito.ArgumentCaptor.forClass(User.class);
+            verify(userMapper).updateById(captor.capture());
+            User updated = captor.getValue();
+            assertEquals("encoded-random-password", updated.getPassword(),
+                    "密码必须经过 passwordEncoder 编码后存储");
+            assertNotEquals("123456", updated.getPassword(),
+                    "不应存储明文弱密码 '123456'");
+        }
+
+        @Test
+        @DisplayName("resetPassword - 编码前的明文密码不应为硬编码 '123456'")
+        void resetPassword_shouldNotUseHardcodedPassword() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            // 捕获传给 encoder 的明文密码，验证它不是历史弱密码
+            when(passwordEncoder.encode(org.mockito.ArgumentMatchers.anyString()))
+                    .thenReturn("encoded");
+
+            readerService.resetPassword(1L);
+
+            org.mockito.ArgumentCaptor<String> plainCaptor =
+                    org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder).encode(plainCaptor.capture());
+            String plainPassword = plainCaptor.getValue();
+            assertNotEquals("123456", plainPassword,
+                    "重置密码不应使用硬编码的弱密码 '123456'");
+            assertTrue(plainPassword.length() >= 8,
+                    "生成的随机密码长度应满足最小安全要求，实际: " + plainPassword.length());
+        }
+
+        @Test
+        @DisplayName("resetPassword - 多次重置应生成不同的随机密码")
+        void resetPassword_shouldGenerateDifferentPasswordsEachTime() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            // 让 encoder 返回原始输入，以便比较两次生成的明文密码
+            when(passwordEncoder.encode(org.mockito.ArgumentMatchers.anyString()))
+                    .thenAnswer(inv -> inv.getArgument(0));
+
+            readerService.resetPassword(1L);
+            org.mockito.ArgumentCaptor<String> firstCaptor =
+                    org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder, org.mockito.Mockito.times(1)).encode(firstCaptor.capture());
+
+            readerService.resetPassword(1L);
+            org.mockito.ArgumentCaptor<String> secondCaptor =
+                    org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder, org.mockito.Mockito.times(2)).encode(secondCaptor.capture());
+
+            String firstPlain = firstCaptor.getValue();
+            String secondPlain = secondCaptor.getValue();
+            assertNotEquals(firstPlain, secondPlain,
+                    "两次重置应生成不同的随机密码，防止回归到固定密码");
+        }
     }
 
     @Nested
