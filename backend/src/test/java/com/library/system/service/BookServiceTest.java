@@ -6,6 +6,7 @@ import com.library.system.dto.BookRequest;
 import com.library.system.dto.BookResponse;
 import com.library.system.dto.PageResult;
 import com.library.system.entity.Book;
+import com.library.system.enums.ErrorCode;
 import com.library.system.exception.BusinessException;
 import com.library.system.exception.ResourceNotFoundException;
 import com.library.system.mapper.BookMapper;
@@ -181,6 +182,56 @@ class BookServiceTest extends BaseTest {
 
             assertThrows(ResourceNotFoundException.class,
                     () -> bookService.updateBook(999L, bookRequest));
+        }
+
+        @Test
+        @DisplayName("更新图书 - 总数下调导致可借数量为负应抛库存异常且不写库")
+        void updateBook_whenStockReductionCausesNegativeAvailable_shouldThrowStockError() {
+            // testBook: totalCount=10, availableCount=8（已借出2本）
+            // 下调总数至1：newAvailable = 8 + (1-10) = -1 < 0
+            bookRequest.setIsbn(testBook.getIsbn());
+            bookRequest.setTotalCount(1);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, bookRequest));
+
+            assertEquals(ErrorCode.BOOK_STOCK_ERROR, ex.getErrorCode());
+            verify(bookMapper, never()).updateById(any());
+        }
+
+        @Test
+        @DisplayName("更新图书 - 乐观锁冲突(updateById返回0)应抛并发异常")
+        void updateBook_whenConcurrentModification_shouldThrowConcurrentError() {
+            // 保持总数不变以通过库存校验，模拟并发更新失败
+            bookRequest.setIsbn(testBook.getIsbn());
+            bookRequest.setTotalCount(testBook.getTotalCount());
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(0);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, bookRequest));
+
+            assertEquals(ErrorCode.CONCURRENT_OPERATION, ex.getErrorCode());
+        }
+
+        @Test
+        @DisplayName("更新图书 - 增加总数时应按差值正确重算可借数量")
+        void updateBook_whenIncreasingTotal_shouldRecomputeAvailableCount() {
+            // testBook: totalCount=10, availableCount=8
+            // 增加总数至15：newAvailable = 8 + (15-10) = 13
+            bookRequest.setIsbn(testBook.getIsbn());
+            bookRequest.setTotalCount(15);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(1);
+
+            bookService.updateBook(1L, bookRequest);
+
+            ArgumentCaptor<Book> captor = ArgumentCaptor.forClass(Book.class);
+            verify(bookMapper).updateById(captor.capture());
+            Book saved = captor.getValue();
+            assertEquals(15, saved.getTotalCount());
+            assertEquals(13, saved.getAvailableCount());
         }
     }
 
