@@ -76,6 +76,7 @@ class AuthServiceTest extends BaseTest {
         loginRequest.setCaptchaCode("1234");
 
         // 注册请求
+        // FIXED: HIGH-2 注册接口现已强制验证码校验，测试需携带有效验证码才能进入后续逻辑
         registerRequest = new RegisterRequest();
         registerRequest.setUsername("newuser");
         registerRequest.setPassword("Pass@1234");
@@ -83,6 +84,8 @@ class AuthServiceTest extends BaseTest {
         registerRequest.setRealName("新用户");
         registerRequest.setPhone("13800138000");
         registerRequest.setEmail("new@test.com");
+        registerRequest.setCaptchaKey("test-captcha-key");
+        registerRequest.setCaptchaCode("1234");
     }
 
     @Nested
@@ -206,6 +209,45 @@ class AuthServiceTest extends BaseTest {
             when(userMapper.selectCount(any())).thenReturn(1L);
 
             assertThrows(BusinessException.class, () -> authService.register(registerRequest));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("缺少验证码 - 应抛出异常且不创建用户")
+        void register_withoutCaptcha_shouldThrow() {
+            registerRequest.setCaptchaKey(null);
+            registerRequest.setCaptchaCode(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码错误 - 应抛出异常且不创建用户")
+        void register_withWrongCaptcha_shouldThrow() {
+            // Redis 中存储 9999，请求携带 1234，不一致
+            when(redisTemplate.opsForValue().get("captcha:wrong-key")).thenReturn("9999");
+            registerRequest.setCaptchaKey("wrong-key");
+            registerRequest.setCaptchaCode("1234");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码错误"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码已过期（Redis无记录）- 应抛出异常且不创建用户")
+        void register_withExpiredCaptcha_shouldThrow() {
+            when(redisTemplate.opsForValue().get("captcha:expired-key")).thenReturn(null);
+            registerRequest.setCaptchaKey("expired-key");
+            registerRequest.setCaptchaCode("1234");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("过期"));
             verify(userMapper, never()).insert(any());
         }
     }
