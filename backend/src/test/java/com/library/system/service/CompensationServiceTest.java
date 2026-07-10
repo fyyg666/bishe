@@ -14,6 +14,7 @@ import com.library.system.mapper.BorrowRecordMapper;
 import com.library.system.mapper.CompensationMapper;
 import com.library.system.mapper.UserMapper;
 import com.library.system.service.impl.CompensationServiceImpl;
+import com.library.system.template.DistributedLockTemplate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -23,6 +24,8 @@ import org.mockito.Mock;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -45,6 +48,9 @@ class CompensationServiceTest extends BaseTest {
 
     @Mock
     private BookMapper bookMapper;
+
+    @Mock
+    private DistributedLockTemplate lockTemplate;
 
     @InjectMocks
     private CompensationServiceImpl compensationService;
@@ -69,6 +75,11 @@ class CompensationServiceTest extends BaseTest {
         testCompensation.setCreateTime(LocalDateTime.now());
 
         lenient().when(userMapper.selectById(1L)).thenReturn(testUser);
+        // buildUserNameMap() 现在通过 selectBatchIds 批量解析用户名
+        lenient().when(userMapper.selectBatchIds(any())).thenReturn(List.of(testUser));
+        // 生产代码将 process* 包裹在分布式锁中，测试中直接执行 Supplier 以模拟持锁执行
+        lenient().when(lockTemplate.executeWithLock(anyString(), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(1)).get());
     }
 
     @Nested
@@ -137,6 +148,24 @@ class CompensationServiceTest extends BaseTest {
             CompensationResponse result = compensationService.processCreditPayment(1L, 2L, 50, "积分抵扣");
 
             assertNotNull(result);
+        }
+
+        @Test
+        @DisplayName("积分抵扣 - 扣除调用方传入的积分金额并使用赔偿单的 compType")
+        void processCreditPayment_deductsCallerSuppliedAmountWithCompType() {
+            // 该提交移除了按 compType 推算罚款（LOST_PENALTY/DAMAGE_PENALTY）的旧逻辑，
+            // 改为直接扣除调用方传入的 creditAmount；此处固化该行为变更，防止回归。
+            testCompensation.setCompType("LOST");
+            when(compensationMapper.selectById(1L)).thenReturn(testCompensation);
+            when(compensationMapper.updateById(any(Compensation.class))).thenReturn(1);
+
+            compensationService.processCreditPayment(1L, 2L, 80, "积分抵扣");
+
+            verify(creditService).deductCredit(eq(1L), eq(80), eq("LOST"),
+                    eq("图书赔偿扣除积分"), eq(1L), eq("COMPENSATION"));
+            verify(compensationMapper).updateById(argThat(c ->
+                    "PAID".equals(c.getStatus()) && "CREDIT".equals(c.getPaymentMethod())
+                            && Integer.valueOf(80).equals(c.getCreditDeducted())));
         }
 
         @Test
