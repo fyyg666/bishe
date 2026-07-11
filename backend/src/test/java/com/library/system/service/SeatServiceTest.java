@@ -416,11 +416,45 @@ class SeatServiceTest extends BaseTest {
             when(userMapper.selectById(1L)).thenReturn(testUser);
             when(seatReservationMapper.countConflictingReservations(anyString(), any(), any(), any()))
                     .thenReturn(0);
-            when(seatReservationMapper.selectByUserAndDate(eq(1L), any(LocalDate.class)))
-                    .thenReturn(Collections.nCopies(Constants.SeatLimit.DAILY_MAX_RESERVATIONS, testReservation));
+            // 生产代码调用 countUserDailyReservations（返回当日预约数），而非 selectByUserAndDate
+            when(seatReservationMapper.countUserDailyReservations(eq(1L), any(LocalDate.class)))
+                    .thenReturn(Constants.SeatLimit.DAILY_MAX_RESERVATIONS);
 
             assertThrows(BusinessException.class,
                     () -> seatService.reserveSeat(1L, reserveRequest));
+        }
+
+        @Test
+        @DisplayName("预约座位 - 今日已满但预约未来日期应成功（限制按预约日期计算）")
+        void reserveSeat_futureDateWhenTodayFull_shouldSucceed() {
+            // 旧实现 checkDailyReservationLimit 使用 LocalDate.now()，导致为未来日期预约时
+            // 仍按"今日"配额拦截；修复后按预约日期计算配额，今日满额不应阻止未来日期预约。
+            LocalDate tomorrow = LocalDate.now().plusDays(1);
+            reserveRequest.setReservationDate(tomorrow);
+            testUser.setViolationCount(0);
+            testUser.setBanUntil(null);
+            Seat seat = new Seat();
+            seat.setId(1L);
+            seat.setSeatNumber("A01");
+            seat.setRoomId(1L);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(seatReservationMapper.countConflictingReservations(anyString(), any(), any(), any()))
+                    .thenReturn(0);
+            // 模拟今日已满、未来日期空闲：旧代码查询今日会返回满额而抛异常，新代码查询未来日期返回0通过
+            when(seatReservationMapper.countUserDailyReservations(eq(1L), any(LocalDate.class)))
+                    .thenAnswer(inv -> {
+                        LocalDate queried = inv.getArgument(1);
+                        return queried.equals(LocalDate.now())
+                                ? Constants.SeatLimit.DAILY_MAX_RESERVATIONS
+                                : 0;
+                    });
+            when(seatMapper.selectOne(any())).thenReturn(seat);
+            when(seatReservationMapper.insert(any(SeatReservation.class))).thenReturn(1);
+
+            SeatReservationResponse response = seatService.reserveSeat(1L, reserveRequest);
+
+            assertNotNull(response);
+            assertEquals(tomorrow, response.getReservationDate());
         }
 
         @Test

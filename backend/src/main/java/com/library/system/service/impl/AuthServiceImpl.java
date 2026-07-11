@@ -150,13 +150,29 @@ public class AuthServiceImpl implements AuthService {
     public LoginResponse refreshToken(String refreshToken) {
         // 验证refresh token
         if (!jwtUtils.validateToken(refreshToken)) {
-            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效"); 
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效");
+        }
+
+        // 安全校验：/auth/refresh 属于 JwtFilter 的 PUBLIC_PATHS，过滤器的类型/黑名单校验被绕过，
+        // 必须在此处补齐，否则：
+        // 1) Access Token（2h）可被当作 Refresh Token（7d）使用，造成有效期放大；
+        // 2) 已登出/已轮换加入黑名单的 Refresh Token 仍可刷新，登出与令牌轮换失效；
+        // 3) 被盗的 Refresh Token 在用户改密/登出后依然有效。
+        String tokenType = jwtUtils.getTokenType(refreshToken);
+        if (!Constants.Token.TOKEN_TYPE_REFRESH.equals(tokenType)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token类型无效");
+        }
+        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
+        if (oldJti == null) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token缺少JTI");
+        }
+        if (tokenBlacklistService.isBlacklisted(Constants.Token.BLACKLIST_PREFIX + oldJti)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已失效");
         }
 
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
         // 将旧Refresh Token加入黑名单（轮换）
-        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
         if (oldJti != null) {
             String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
             long remainingTtl = getTokenRemainingTtl(refreshToken);

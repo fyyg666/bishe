@@ -202,6 +202,13 @@ public class ReaderServiceImpl implements ReaderService {
         // 管理员可修改的内容
         if (isAdmin) {
             if (role != null) {
+                // 权限提升保护：修改角色（尤其是提升为 ADMIN）必须由真正的 ADMIN 发起。
+                // isCurrentUserAdmin 对 LIBRARIAN 同样返回 true，若不在此处二次校验，
+                // LIBRARIAN 即可将自己的 role 改为 ADMIN，刷新令牌后获得管理员权限。
+                User caller = userMapper.selectById(currentUserId);
+                if (caller == null || !Constants.Role.ADMIN.equals(caller.getRole())) {
+                    throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "仅管理员可修改用户角色");
+                }
                 user.setRole(role);
             }
             if (status != null) {

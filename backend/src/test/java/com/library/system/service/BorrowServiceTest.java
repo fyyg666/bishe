@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.redisson.api.RLock;
@@ -73,6 +74,9 @@ class BorrowServiceTest extends BaseTest {
 
     @Mock
     private BorrowRuleService borrowRuleService;
+
+    @Mock
+    private org.springframework.context.ApplicationEventPublisher eventPublisher;
 
     @InjectMocks
     private BorrowServiceImpl borrowService;
@@ -277,6 +281,29 @@ class BorrowServiceTest extends BaseTest {
         }
 
         @Test
+        @DisplayName("还书成功 - 记录已被夜间任务标记为OVERDUE状态时仍可归还")
+        void returnBook_whenStatusOverdue_shouldStillReturn() {
+            // 夜间 checkOverdueBooks 会把到期未还的 BORROWING 记录置为 OVERDUE。
+            // 若归还路径只接受 BORROWING，逾期记录将永远无法归还（库存永久丢失）。
+            // 这里验证 OVERDUE 状态的记录也能正常归还。
+            testRecord.setStatus(Constants.BorrowStatus.OVERDUE);
+            testRecord.setDueDate(LocalDateTime.now().minusDays(5));
+            when(borrowRecordMapper.selectBorrowWithJoinById(100L)).thenReturn(testRecord);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(userMapper.updateBorrowCount(anyLong(), anyInt(), anyInt())).thenReturn(1);
+            when(bookMapper.updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(1);
+            when(holidayUtil.countHolidayDaysBetween(any(), any())).thenReturn(0L);
+            doNothing().when(creditService).processReturnCredit(anyLong(), anyLong(), anyInt(), any(), any());
+
+            BorrowResponse response = borrowService.returnBook(1L, 100L);
+
+            assertNotNull(response);
+            verify(borrowRecordMapper).updateById(any(BorrowRecord.class));
+            verify(bookMapper).updateAvailableCount(1L, 1, 0, 0);
+        }
+
+        @Test
         @DisplayName("还书失败 - 借阅记录不存在")
         void returnBook_whenRecordNotExists_shouldThrowException() {
             when(borrowRecordMapper.selectBorrowWithJoinById(999L)).thenReturn(null);
@@ -393,6 +420,32 @@ class BorrowServiceTest extends BaseTest {
             when(borrowRecordMapper.selectCount(any())).thenReturn(0L);
 
             assertFalse(borrowService.hasOverdueBooks(1L));
+        }
+
+        @Test
+        @DisplayName("hasOverdueBooks - 查询应同时包含OVERDUE状态，避免夜间任务转换后绕过逾期检查")
+        void hasOverdueBooks_shouldIncludeOverdueStatusInQuery() {
+            // 夜间 checkOverdueBooks 会把到期未还的 BORROWING 记录转为 OVERDUE。
+            // 若 hasOverdueBooks 仅统计 BORROWING，转换后逾期用户即可继续借书。
+            // 旧实现全为 AND 连接；修复后加入 OR(status=OVERDUE) 分支。
+            when(borrowRecordMapper.selectCount(any())).thenReturn(0L);
+
+            borrowService.hasOverdueBooks(1L);
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<BorrowRecord>> captor =
+                    ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper.class);
+            verify(borrowRecordMapper).selectCount(captor.capture());
+            // getSqlSegment() 会触发嵌套 wrapper 参数合并到父级 paramNameValuePairs
+            com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<BorrowRecord> wrapper = captor.getValue();
+            String sql = wrapper.getSqlSegment();
+            assertNotNull(sql);
+            String upper = sql.toUpperCase();
+            boolean hasOrBranch = upper.contains(" OR ") || upper.contains(")OR(") || upper.contains(") OR (");
+            boolean hasOverdueParam = wrapper.getParamNameValuePairs().values().stream()
+                    .anyMatch(v -> Constants.BorrowStatus.OVERDUE.equals(v));
+            assertTrue(hasOrBranch || hasOverdueParam,
+                    "hasOverdueBooks 查询应包含 OR/OVERDUE 分支以覆盖 OVERDUE 状态，实际SQL: " + sql);
         }
 
         @Test

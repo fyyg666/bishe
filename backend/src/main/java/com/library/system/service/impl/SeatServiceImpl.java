@@ -443,17 +443,21 @@ public class SeatServiceImpl implements SeatService {
         }
 
         // 检查用户当天预约数量限制
-        checkDailyReservationLimit(userId);
+        checkDailyReservationLimit(userId, time.date());
     }
 
     /**
      * 检查用户当天预约数量限制
      */
-    private void checkDailyReservationLimit(Long userId) {
-        Integer count = seatReservationMapper.countUserDailyReservations(userId, LocalDate.now());
-        long todayReservations = count != null ? count : 0;
-        if (todayReservations >= Constants.SeatLimit.DAILY_MAX_RESERVATIONS) { 
-            throw new BusinessException(ErrorCode.RATE_LIMIT_EXCEEDED, 
+    private void checkDailyReservationLimit(Long userId, LocalDate reservationDate) {
+        // 限制应针对"预约所在的日期"，而非"提交预约的当前日期"。
+        // 此前使用 LocalDate.now()，用户为明天/后天预约时不计入今日配额，
+        // 可无限囤积未来日期的座位；叠加 Bug3（预约当天 00:30 即被判过期），
+        // 囤积的座位几乎必然变为违约并触发 72 小时封禁。
+        Integer count = seatReservationMapper.countUserDailyReservations(userId, reservationDate);
+        long dayReservations = count != null ? count : 0;
+        if (dayReservations >= Constants.SeatLimit.DAILY_MAX_RESERVATIONS) {
+            throw new BusinessException(ErrorCode.RATE_LIMIT_EXCEEDED,
                     "每天最多预约" + Constants.SeatLimit.DAILY_MAX_RESERVATIONS + "个时段");
         }
     }

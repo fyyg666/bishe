@@ -81,9 +81,10 @@ mybatis-plus:
       logic-not-delete-value: 0
 
 # JWT配置
-# 生产环境必须通过JWT_SECRET环境变量设置强密钥（至少32字符）
+# 必须通过JWT_SECRET环境变量设置强密钥（至少32字符）。
+# 不再提供内置默认值：默认密钥一旦泄露，攻击者可伪造任意管理员JWT，造成完整身份冒用。
 jwt:
-  secret: ${JWT_SECRET:library-dev-jwt-secret-key-2026-min-32-chars}
+  secret: ${JWT_SECRET}
   access-token-expiration: 7200000
   refresh-token-expiration: 604800000
   key-rotation-days: 90

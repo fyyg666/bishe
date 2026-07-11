@@ -1,6 +1,7 @@
 package com.library.system.service;
 
 import com.library.system.base.BaseTest;
+import com.library.system.common.Constants;
 import com.library.system.dto.PageResult;
 import com.library.system.dto.ReaderResponse;
 import com.library.system.entity.User;
@@ -208,12 +209,50 @@ class ReaderServiceTest extends BaseTest {
         @Test
         @DisplayName("updateReader - 管理员可修改角色和状态")
         void updateReader_adminCanChangeRoleAndStatus() {
+            // 调用者为 ADMIN（currentUserId=2L），target=1L
+            User adminCaller = new User();
+            adminCaller.setId(2L);
+            adminCaller.setRole(Constants.Role.ADMIN);
             when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(userMapper.selectById(2L)).thenReturn(adminCaller);
 
             readerService.updateReader(1L, 2L, true, null, null, null, null, "LIBRARIAN", "DISABLED", 200, 10);
 
             verify(userMapper).updateById(argThat(u ->
                     "LIBRARIAN".equals(u.getRole()) && "DISABLED".equals(u.getStatus())));
+        }
+
+        @Test
+        @DisplayName("updateReader - LIBRARIAN不得修改任何用户的角色（防止提权为ADMIN）")
+        void updateReader_librarianCannotChangeRole_shouldThrow() {
+            // isCurrentUserAdmin 对 LIBRARIAN 同样返回 true，因此 LIBRARIAN 可进入 isAdmin 分支。
+            // 但修改角色（尤其提升为 ADMIN）必须由真正的 ADMIN 发起，否则 LIBRARIAN 可自提权。
+            User librarianCaller = new User();
+            librarianCaller.setId(2L);
+            librarianCaller.setRole(Constants.Role.LIBRARIAN);
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(userMapper.selectById(2L)).thenReturn(librarianCaller);
+
+            assertThrows(ForbiddenException.class,
+                    () -> readerService.updateReader(2L, 2L, true, null, null, null, null,
+                            Constants.Role.ADMIN, null, null, null));
+            // 角色不应被修改
+            verify(userMapper, never()).updateById(any(User.class));
+        }
+
+        @Test
+        @DisplayName("updateReader - LIBRARIAN可修改非角色字段（状态/积分等）")
+        void updateReader_librarianCanChangeNonRoleFields() {
+            User librarianCaller = new User();
+            librarianCaller.setId(2L);
+            librarianCaller.setRole(Constants.Role.LIBRARIAN);
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+
+            readerService.updateReader(1L, 2L, true, null, null, null, null,
+                    null, "DISABLED", 200, 10);
+
+            verify(userMapper).updateById(argThat(u ->
+                    "DISABLED".equals(u.getStatus()) && u.getCreditScore() == 200));
         }
     }
 

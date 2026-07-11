@@ -280,8 +280,13 @@ public class BorrowServiceImpl implements BorrowService {
     public boolean hasOverdueBooks(Long userId) {
         LambdaQueryWrapper<BorrowRecord> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(BorrowRecord::getUserId, userId);
-        wrapper.eq(BorrowRecord::getStatus, Constants.BorrowStatus.BORROWING);
-        wrapper.lt(BorrowRecord::getDueDate, LocalDateTime.now());
+        // 夜间定时任务会把到期未还的 BORROWING 记录转为 OVERDUE，
+        // 若仅统计 BORROWING，则转换后逾期用户即可继续借书，绕过"逾期不可借书"约束。
+        // 这里同时统计 BORROWING 且 dueDate 已过、以及 OVERDUE 两种情况。
+        wrapper.and(w -> w
+                .and(w1 -> w1.eq(BorrowRecord::getStatus, Constants.BorrowStatus.BORROWING)
+                        .lt(BorrowRecord::getDueDate, LocalDateTime.now()))
+                .or().eq(BorrowRecord::getStatus, Constants.BorrowStatus.OVERDUE));
         wrapper.eq(BorrowRecord::getDeleted, 0);
 
         return borrowRecordMapper.selectCount(wrapper) > 0;
@@ -439,7 +444,12 @@ public class BorrowServiceImpl implements BorrowService {
         if (!record.getUserId().equals(userId)) {
             throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此借阅记录");
         }
-        if (!Constants.BorrowStatus.BORROWING.equals(record.getStatus())) {
+        // 允许归还处于 BORROWING 或 OVERDUE 状态的记录：
+        // 夜间定时任务会将到期未还的记录由 BORROWING 转为 OVERDUE，若仅允许 BORROWING，
+        // 则逾期记录将永远无法归还，造成库存永久丢失及借阅计数永久虚高。
+        // 续借路径仍由 validateRecordNotOverdue 单独拦截逾期记录。
+        if (!Constants.BorrowStatus.BORROWING.equals(record.getStatus())
+                && !Constants.BorrowStatus.OVERDUE.equals(record.getStatus())) {
             throw new BusinessException(ErrorCode.BORROW_ALREADY_RETURNED, "该图书已归还或状态异常");
         }
         return record;

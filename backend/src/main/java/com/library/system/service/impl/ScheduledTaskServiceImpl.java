@@ -98,7 +98,13 @@ public class ScheduledTaskServiceImpl {
                 LambdaQueryWrapper<SeatReservation> wrapper = new LambdaQueryWrapper<>();
                 wrapper.eq(SeatReservation::getDeleted, 0)
                         .eq(SeatReservation::getStatus, Constants.ReservationStatus.PENDING)
-                        .apply("CONCAT(reservation_date, ' ', start_time) < DATE_ADD(NOW(), INTERVAL -30 MINUTE)");
+                        // reservation_date 与 start_time 均为 DATETIME 列：
+                        // reservation_date 存放日期（午夜），start_time 仅时间部分有意义。
+                        // 此前使用 CONCAT 会得到 'YYYY-MM-DD 00:00:00 ...' 的非法字符串，
+                        // MySQL 解析时只取 reservation_date 的午夜，导致预约当天 00:30 即判定过期，
+                        // 所有预约都被错判违约并扣分。改用 ADDTIME(reservation_date, TIME(start_time))
+                        // 正确组合出预约开始时刻，再与"当前时间 - 30 分钟"比较。
+                        .apply("ADDTIME(reservation_date, TIME(start_time)) < DATE_ADD(NOW(), INTERVAL -30 MINUTE)");
 
                 List<SeatReservation> expiredList = seatReservationMapper.selectList(wrapper);
                 for (SeatReservation reservation : expiredList) {

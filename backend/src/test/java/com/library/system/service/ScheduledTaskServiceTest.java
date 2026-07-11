@@ -16,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.redisson.api.RLock;
@@ -205,6 +206,30 @@ class ScheduledTaskServiceTest extends BaseTest {
 
             assertDoesNotThrow(() -> scheduledTaskService.checkExpiredReservations());
             verify(userMapper, never()).updateById(any());
+        }
+
+        @Test
+        @DisplayName("checkExpiredReservations - 过期判定应使用ADDTIME组合日期时间，而非CONCAT")
+        void checkExpiredReservations_shouldUseAddTimeNotConcat() {
+            // 旧实现 CONCAT(reservation_date, ' ', start_time) 作用于两个 DATETIME 列，
+            // 产生非法字符串，MySQL 解析为 reservation_date 的午夜，
+            // 导致预约当天 00:30 即被判过期（早于 09:00 开馆约 8.5 小时）。
+            // 修复后使用 ADDTIME(reservation_date, TIME(start_time)) 正确组合预约开始时刻。
+            when(seatReservationMapper.selectList(any(LambdaQueryWrapper.class)))
+                    .thenReturn(Collections.emptyList());
+
+            scheduledTaskService.checkExpiredReservations();
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<LambdaQueryWrapper<SeatReservation>> captor =
+                    ArgumentCaptor.forClass(LambdaQueryWrapper.class);
+            verify(seatReservationMapper).selectList(captor.capture());
+            String sql = captor.getValue().getSqlSegment();
+            assertNotNull(sql);
+            assertTrue(sql.toUpperCase().contains("ADDTIME"),
+                    "过期判定应使用 ADDTIME 组合日期时间，实际SQL: " + sql);
+            assertFalse(sql.toUpperCase().contains("CONCAT"),
+                    "过期判定不应再使用 CONCAT，实际SQL: " + sql);
         }
     }
 
