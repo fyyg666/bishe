@@ -83,6 +83,9 @@ class AuthServiceTest extends BaseTest {
         registerRequest.setRealName("新用户");
         registerRequest.setPhone("13800138000");
         registerRequest.setEmail("new@test.com");
+        // FIXED: HIGH-2 register() 现已要求验证码校验，测试请求须携带有效验证码
+        registerRequest.setCaptchaKey("test-captcha-key");
+        registerRequest.setCaptchaCode("1234");
     }
 
     @Nested
@@ -206,6 +209,51 @@ class AuthServiceTest extends BaseTest {
             when(userMapper.selectCount(any())).thenReturn(1L);
 
             assertThrows(BusinessException.class, () -> authService.register(registerRequest));
+            verify(userMapper, never()).insert(any());
+        }
+    }
+
+    /**
+     * 验证 HIGH-2 修复：register() 必须调用验证码校验，与 login() 保持一致。
+     * 这些用例锁定了"注册接口缺少验证码防护"被再次移除时的回归风险。
+     */
+    @Nested
+    @DisplayName("注册验证码校验用例 (HIGH-2)")
+    class RegisterCaptchaTests {
+
+        @Test
+        @DisplayName("验证码为空 - 应在创建用户前抛出异常")
+        void register_withoutCaptcha_shouldThrowBeforeUserCreation() {
+            registerRequest.setCaptchaKey(null);
+            registerRequest.setCaptchaCode(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码"), "应提示验证码相关错误");
+            // 关键：验证码缺失时不得触碰数据库
+            verify(userMapper, never()).selectCount(any());
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码已过期 - 应抛出异常")
+        void register_withExpiredCaptcha_shouldThrow() {
+            when(redisTemplate.opsForValue().get("captcha:test-captcha-key")).thenReturn(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("过期"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码错误 - 应抛出异常")
+        void register_withWrongCaptcha_shouldThrow() {
+            when(redisTemplate.opsForValue().get("captcha:test-captcha-key")).thenReturn("9999");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码错误"));
             verify(userMapper, never()).insert(any());
         }
     }

@@ -9,6 +9,7 @@ import com.library.system.entity.Book;
 import com.library.system.exception.BusinessException;
 import com.library.system.exception.ResourceNotFoundException;
 import com.library.system.mapper.BookMapper;
+import com.library.system.enums.ErrorCode;
 import com.library.system.service.impl.BookServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -283,6 +284,66 @@ class BookServiceTest extends BaseTest {
             assertThrows(ResourceNotFoundException.class,
                     () -> bookService.getBookById(999L));
             verify(bookMapper, never()).selectById(any());
+        }
+    }
+
+    /**
+     * 库存与并发边界用例：updateBook 中存在两处此前未被覆盖的业务关键分支——
+     * 可借数量为负的库存校验、以及乐观更新失败(updateById 返回 0)的并发冲突。
+     * 这些边界一旦退化将导致负库存数据落库或静默丢失更新。
+     */
+    @Nested
+    @DisplayName("库存与并发边界用例")
+    class StockAndConcurrencyTests {
+
+        /** 复用 testBook 的 ISBN，避免触发 ISBN 冲突分支，聚焦库存/并发逻辑 */
+        private BookRequest stockUpdateRequest(int total) {
+            BookRequest req = new BookRequest();
+            req.setIsbn(testBook.getIsbn());
+            req.setTitle("边界更新");
+            req.setAuthor("a");
+            req.setPublisher("p");
+            req.setCategoryId(1L);
+            req.setTotalCount(total);
+            req.setPrice(new BigDecimal("10.00"));
+            return req;
+        }
+
+        @Test
+        @DisplayName("更新图书 - 新总数低于已借出数量时应抛 BOOK_STOCK_ERROR 且不落库")
+        void updateBook_totalCountBelowBorrowed_shouldThrowStockError() {
+            // testBook: total=10, available=8 → 已借出 2；新总数 1 → available = 8 + (1-10) = -1
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, stockUpdateRequest(1)));
+            assertEquals(ErrorCode.BOOK_STOCK_ERROR, ex.getErrorCode());
+            verify(bookMapper, never()).updateById(any());
+        }
+
+        @Test
+        @DisplayName("更新图书 - 新总数等于已借出数量时为边界放行(available=0)")
+        void updateBook_totalCountEqualsBorrowed_shouldSucceedWithZeroAvailable() {
+            // 已借出 2，新总数 2 → available = 8 + (2-10) = 0（非负，边界放行）
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(1);
+
+            BookResponse response = bookService.updateBook(1L, stockUpdateRequest(2));
+
+            assertNotNull(response);
+            assertEquals(2, response.getTotalCount());
+            assertEquals(0, response.getAvailableCount());
+        }
+
+        @Test
+        @DisplayName("更新图书 - 乐观更新失败(updateById=0)应抛 CONCURRENT_OPERATION")
+        void updateBook_concurrentModification_shouldThrowConcurrent() {
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(0);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, stockUpdateRequest(10)));
+            assertEquals(ErrorCode.CONCURRENT_OPERATION, ex.getErrorCode());
         }
     }
 }
