@@ -5,6 +5,7 @@ import com.library.system.dto.LoginRequest;
 import com.library.system.dto.RegisterRequest;
 import com.library.system.dto.LoginResponse;
 import com.library.system.entity.User;
+import com.library.system.enums.ErrorCode;
 import com.library.system.exception.BusinessException;
 import com.library.system.mapper.UserMapper;
 import com.library.system.service.impl.AuthServiceImpl;
@@ -76,6 +77,8 @@ class AuthServiceTest extends BaseTest {
         loginRequest.setCaptchaCode("1234");
 
         // 注册请求
+        // FIXED: HIGH-2 register() 现已强制验证码校验，测试必须提供有效验证码
+        // 否则会在到达业务逻辑前抛出 "验证码不能为空"，使后续断言失效
         registerRequest = new RegisterRequest();
         registerRequest.setUsername("newuser");
         registerRequest.setPassword("Pass@1234");
@@ -83,6 +86,8 @@ class AuthServiceTest extends BaseTest {
         registerRequest.setRealName("新用户");
         registerRequest.setPhone("13800138000");
         registerRequest.setEmail("new@test.com");
+        registerRequest.setCaptchaKey("register-captcha-key");
+        registerRequest.setCaptchaCode("1234");
     }
 
     @Nested
@@ -205,8 +210,93 @@ class AuthServiceTest extends BaseTest {
         void register_withDuplicateUsername_shouldThrowException() {
             when(userMapper.selectCount(any())).thenReturn(1L);
 
-            assertThrows(BusinessException.class, () -> authService.register(registerRequest));
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            // 强化断言：验证码通过后才能到达用户名重复检查，确保测试的是真实路径
+            assertEquals(ErrorCode.USERNAME_EXISTS, ex.getErrorCode());
             verify(userMapper, never()).insert(any());
+        }
+    }
+
+    /**
+     * 验证码校验用例 — 覆盖 HIGH-2 修复（register() 新增验证码防护）
+     *
+     * 修复前 register() 完全没有验证码校验，可被脚本批量注册。
+     * 该测试集锁定以下行为契约：
+     *   1. 验证码为空 → AUTH_FAILED "验证码不能为空"
+     *   2. 验证码已过期（Redis 无记录）→ AUTH_FAILED "验证码已过期"
+     *   3. 验证码错误 → AUTH_FAILED "验证码错误"
+     *   4. 校验通过后立即从 Redis 删除（一次性使用，防止重放）
+     *   5. 验证码错误时不应执行任何用户创建操作
+     */
+    @Nested
+    @DisplayName("注册验证码校验用例")
+    class RegisterCaptchaTests {
+
+        @Test
+        @DisplayName("验证码Key为空 - 应抛出 AUTH_FAILED")
+        void register_withoutCaptchaKey_shouldThrow() {
+            registerRequest.setCaptchaKey(null);
+            registerRequest.setCaptchaCode("1234");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertEquals(ErrorCode.AUTH_FAILED, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码Code为空 - 应抛出 AUTH_FAILED")
+        void register_withoutCaptchaCode_shouldThrow() {
+            registerRequest.setCaptchaKey("register-captcha-key");
+            registerRequest.setCaptchaCode("");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertEquals(ErrorCode.AUTH_FAILED, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码已过期 - 应抛出 AUTH_FAILED")
+        void register_withExpiredCaptcha_shouldThrow() {
+            // Redis 中无对应 key（验证码已过期或从未生成）
+            when(redisTemplate.opsForValue().get("captcha:register-captcha-key")).thenReturn(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertEquals(ErrorCode.AUTH_FAILED, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("验证码已过期"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码错误 - 应抛出 AUTH_FAILED 且不创建用户")
+        void register_withWrongCaptcha_shouldThrowAndNotInsert() {
+            when(redisTemplate.opsForValue().get("captcha:register-captcha-key")).thenReturn("9999");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertEquals(ErrorCode.AUTH_FAILED, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("验证码错误"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码正确 - 应一次性消费（从Redis删除）后继续注册流程")
+        void register_withValidCaptcha_shouldConsumeAndProceed() {
+            when(redisTemplate.opsForValue().get("captcha:register-captcha-key")).thenReturn("1234");
+            when(userMapper.selectCount(any())).thenReturn(0L);
+            when(passwordEncoder.encode("Pass@1234")).thenReturn("encoded-new-password");
+            when(userMapper.insert(any(User.class))).thenReturn(1);
+
+            authService.register(registerRequest);
+
+            // 关键不变量：验证码必须一次性消费，防止同一验证码被重放注册
+            verify(redisTemplate).delete("captcha:register-captcha-key");
+            verify(userMapper).insert(any(User.class));
         }
     }
 
