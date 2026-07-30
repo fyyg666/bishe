@@ -1,6 +1,7 @@
 package com.library.system.service;
 
 import com.library.system.base.BaseTest;
+import com.library.system.common.Constants;
 import com.library.system.dto.PageResult;
 import com.library.system.dto.ReaderResponse;
 import com.library.system.entity.User;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -255,13 +257,45 @@ class ReaderServiceTest extends BaseTest {
         }
 
         @Test
-        @DisplayName("resetPassword - 成功重置为默认密码")
+        @DisplayName("resetPassword - 成功重置为随机密码(SEC-HIGH: 非硬编码123456)")
         void resetPassword_success() {
             when(userMapper.selectById(1L)).thenReturn(testReader);
 
             readerService.resetPassword(1L);
 
-            verify(userMapper).updateById(any(User.class));
+            // 捕获传给 passwordEncoder.encode 的明文密码，验证其属性
+            ArgumentCaptor<String> plaintextCaptor = ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder).encode(plaintextCaptor.capture());
+            String plaintext = plaintextCaptor.getValue();
+
+            // SEC-HIGH 回归防护: 明文密码不应为硬编码的 "123456"
+            assertNotEquals("123456", plaintext, "重置密码不应为硬编码弱密码");
+            // 应为 12 位随机密码
+            assertEquals(Constants.Security.DEFAULT_PASSWORD_LENGTH, plaintext.length());
+
+            // 验证写入数据库的是编码后的密码，而非明文
+            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
+            verify(userMapper).updateById(userCaptor.capture());
+            assertEquals("encoded-password", userCaptor.getValue().getPassword(),
+                    "数据库应存储编码后的密码");
+            assertNotEquals(plaintext, userCaptor.getValue().getPassword(),
+                    "不应将明文密码直接写入数据库");
+        }
+
+        @Test
+        @DisplayName("resetPassword - 两次重置应生成不同的随机密码")
+        void resetPassword_twice_shouldGenerateDifferentPasswords() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+
+            readerService.resetPassword(1L);
+            readerService.resetPassword(1L);
+
+            ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder, times(2)).encode(captor.capture());
+            java.util.List<String> plaintexts = captor.getAllValues();
+
+            assertNotEquals(plaintexts.get(0), plaintexts.get(1),
+                    "两次重置应生成不同的随机密码");
         }
 
         @Test
