@@ -44,3 +44,35 @@ it('should restore token from sessionStorage on module load', async () => {
   const auth = await import('@/utils/auth')
   expect(auth.getToken()).toBe('restored-token')
 })
+
+// ===== HIGH-5 refreshToken 持久化与跨刷新存活（修复前未断言，回归会丢失刷新能力）=====
+
+it('setToken - should persist refresh token to sessionStorage', async () => {
+  const auth = await import('@/utils/auth')
+  auth.setToken('access-1', 'refresh-1')
+  expect(sessionStorage.getItem('refresh_token')).toBe('refresh-1')
+})
+
+it('setToken - refresh=null should remove refresh token from sessionStorage', async () => {
+  const auth = await import('@/utils/auth')
+  auth.setToken('access-1', 'refresh-1')
+  auth.setToken('access-2', null)
+  expect(sessionStorage.getItem('refresh_token')).toBeNull()
+})
+
+it('clearToken - should remove refresh token from sessionStorage', async () => {
+  const auth = await import('@/utils/auth')
+  auth.setToken('access-1', 'refresh-1')
+  auth.clearToken()
+  expect(sessionStorage.getItem('refresh_token')).toBeNull()
+  expect(sessionStorage.getItem('access_token')).toBeNull()
+})
+
+it('should restore refresh token from sessionStorage on module reload (page-refresh survival)', async () => {
+  // HIGH-5 核心不变量: 页面刷新后 refreshToken 不得丢失，否则自动续期会发送 null
+  sessionStorage.setItem('access_token', 'access-survived')
+  sessionStorage.setItem('refresh_token', 'refresh-survived')
+  const auth = await import('@/utils/auth')
+  expect(auth.getToken()).toBe('access-survived')
+  expect(auth.getRefreshToken()).toBe('refresh-survived')
+})

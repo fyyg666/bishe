@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -271,6 +272,45 @@ class ReaderServiceTest extends BaseTest {
 
             assertThrows(ResourceNotFoundException.class,
                     () -> readerService.resetPassword(999L));
+        }
+
+        // ===== HIGH-4 默认密码安全不变量（修复前未断言，硬编码 123456 回归会被放过）=====
+
+        @Test
+        @DisplayName("resetPassword - 应使用编码后的随机密码，不得为明文 123456")
+        void resetPassword_shouldEncodeRandomPasswordNotHardcoded() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+
+            readerService.resetPassword(1L);
+
+            // 1) 捕获传入 encoder 的明文密码：必须是 12 位随机串，且绝不是硬编码的 "123456"
+            ArgumentCaptor<String> rawPasswordCaptor = ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder).encode(rawPasswordCaptor.capture());
+            String rawPassword = rawPasswordCaptor.getValue();
+            assertNotEquals("123456", rawPassword, "默认密码不得再使用硬编码弱密码 123456");
+            assertEquals(12, rawPassword.length(), "默认密码长度应为 12 位");
+            assertTrue(rawPassword.matches("^[A-Za-z0-9@#$%]+$"),
+                    "默认密码应仅包含安全字符集内的字符");
+
+            // 2) 捕获持久化的 User：密码字段必须是编码后的值，而非明文
+            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
+            verify(userMapper).updateById(userCaptor.capture());
+            User saved = userCaptor.getValue();
+            assertEquals("encoded-password", saved.getPassword(),
+                    "持久化的密码必须是编码后的值，不得为明文");
+            assertNotEquals(rawPassword, saved.getPassword(),
+                    "持久化密码不得等于明文随机密码");
+        }
+
+        @Test
+        @DisplayName("resetPassword - 软删除用户应拒绝重置")
+        void resetPassword_softDeleted_shouldThrow() {
+            testReader.setDeleted(1);
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+
+            assertThrows(ResourceNotFoundException.class,
+                    () -> readerService.resetPassword(1L));
+            verify(userMapper, never()).updateById(any(User.class));
         }
     }
 
