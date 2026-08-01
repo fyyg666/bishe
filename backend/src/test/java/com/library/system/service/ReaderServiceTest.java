@@ -255,13 +255,55 @@ class ReaderServiceTest extends BaseTest {
         }
 
         @Test
-        @DisplayName("resetPassword - 成功重置为默认密码")
+        @DisplayName("resetPassword - 成功重置为随机默认密码")
         void resetPassword_success() {
             when(userMapper.selectById(1L)).thenReturn(testReader);
 
             readerService.resetPassword(1L);
 
             verify(userMapper).updateById(any(User.class));
+        }
+
+        @Test
+        @DisplayName("resetPassword - 应使用随机密码而非硬编码弱密码 (FIXED: SEC-HIGH)")
+        void resetPassword_shouldUseRandomPassword_notHardcoded() {
+            testReader.setPassword("old-encoded-password");
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+
+            readerService.resetPassword(1L);
+
+            org.mockito.ArgumentCaptor<User> captor = org.mockito.ArgumentCaptor.forClass(User.class);
+            verify(userMapper).updateById(captor.capture());
+            String newPassword = captor.getValue().getPassword();
+
+            // 1. 必须经过 PasswordEncoder 编码（与旧密码不同）
+            assertNotEquals("old-encoded-password", newPassword, "密码未更新");
+            // 2. 不应是明文 "123456"（旧硬编码弱密码）
+            assertNotEquals("123456", newPassword, "密码回退为硬编码弱密码 123456");
+            // 3. PasswordEncoder.encode 应被调用（证明密码经过编码而非明文存储）
+            verify(passwordEncoder).encode(anyString());
+        }
+
+        @Test
+        @DisplayName("resetPassword - 多次重置应生成不同密码（防止可预测性）")
+        void resetPassword_multipleResets_shouldProduceDifferentPasswords() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            // 让 encode 原样返回输入，以便观察 generateDefaultPassword 的输出
+            lenient().when(passwordEncoder.encode(anyString()))
+                    .thenAnswer(inv -> inv.getArgument(0));
+
+            for (int i = 0; i < 10; i++) {
+                readerService.resetPassword(1L);
+            }
+
+            // 捕获所有 encode 调用的入参（即生成的随机密码）
+            org.mockito.ArgumentCaptor<String> pwCaptor =
+                    org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(passwordEncoder, org.mockito.Mockito.atLeast(10)).encode(pwCaptor.capture());
+            java.util.Set<String> uniquePasswords = new java.util.HashSet<>(pwCaptor.getAllValues());
+            // 10 次重置至少应产生 9 个不同密码（容忍极罕见的碰撞）
+            assertTrue(uniquePasswords.size() >= 9,
+                    "10次重置仅生成 " + uniquePasswords.size() + " 个不同密码，密码可预测");
         }
 
         @Test
