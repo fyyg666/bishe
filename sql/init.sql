@@ -263,9 +263,9 @@ CREATE TABLE sys_operation_log (
 -- 初始化数据
 -- =========================================
 
--- 插入默认管理员账户 (密码: admin123)
+-- 插入默认管理员账户 (初始密码: LibAdmin_PlsRotate_2026! —— 首次登录后请立即修改)
 INSERT INTO sys_user (username, password, real_name, role, status, credit_score) VALUES
-('admin', '$2a$10$QiOOZxFl4HMIUZ2SI4IOCeFNURPoVDf/mzISxZxJegX1MGNTecq6W', '系统管理员', 'ADMIN', 'NORMAL', 100);
+('admin', '$2b$10$Hy1/ViJhnQJO.Gw.FfypV.PcBU7LI8EF.NA7KSB6Ycv.rx4MmCxJK', '系统管理员', 'ADMIN', 'NORMAL', 100);
 
 -- 插入图书分类
 INSERT INTO book_category (name, code, parent_id, sort_order) VALUES

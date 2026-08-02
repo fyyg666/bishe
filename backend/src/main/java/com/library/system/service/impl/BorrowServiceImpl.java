@@ -107,7 +107,9 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse returnBook(Long userId, Long borrowId) {
-        String lockKey = "borrow:return:" + borrowId;
+        // 安全修复: 归还与续借共用同一把锁，避免两者并发执行时乐观锁冲突被静默忽略
+        // 导致库存/借阅数与记录状态不一致（库存虚增、借阅数虚减、重复归还）。
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
@@ -159,7 +161,8 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse renewBook(Long userId, Long borrowId, Integer days) {
-        String lockKey = "borrow:renew:" + borrowId;
+        // 安全修复: 与 returnBook 共用同一把锁，互斥执行，杜绝归还/续借竞态。
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
@@ -477,7 +480,12 @@ public class BorrowServiceImpl implements BorrowService {
         record.setStatus(Constants.BorrowStatus.RETURNED);
         record.setOverdueDays(overdueDays);
         record.setFineAmount(fineAmount);
-        borrowRecordMapper.updateById(record);
+        // 安全修复: 检查更新行数。乐观锁（@Version）冲突时返回0，必须抛出异常回滚，
+        // 否则后续会照常增加库存、扣减借阅数，而记录状态仍是 BORROWING，造成数据不一致。
+        int updated = borrowRecordMapper.updateById(record);
+        if (updated == 0) {
+            throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "借阅记录已被其他操作修改，请刷新后重试");
+        }
     }
 
     /**
@@ -528,7 +536,12 @@ public class BorrowServiceImpl implements BorrowService {
         int actualRenewDays = renewDays > 0 ? renewDays : rule.getRenewDays();
         record.setDueDate(record.getDueDate().plusDays(actualRenewDays));
         record.setRenewCount(record.getRenewCount() + 1);
-        borrowRecordMapper.updateById(record);
+        // 安全修复: 检查更新行数。乐观锁冲突（如并发归还先行提交）时返回0，
+        // 若静默忽略会向用户返回"续借成功"但实际未生效，导致后续按原到期日计算逾期罚款。
+        int updated = borrowRecordMapper.updateById(record);
+        if (updated == 0) {
+            throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "借阅记录已被其他操作修改，请刷新后重试");
+        }
     }
 
     /**

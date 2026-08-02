@@ -208,12 +208,54 @@ class ReaderServiceTest extends BaseTest {
         @Test
         @DisplayName("updateReader - 管理员可修改角色和状态")
         void updateReader_adminCanChangeRoleAndStatus() {
+            // 安全修复回归: 敏感字段(角色/状态/信用/借阅上限)改为按操作者真实角色(严格ADMIN)鉴权，
+            // 需额外 stub 操作者(当前用户)的查询。
+            User adminOperator = new User();
+            adminOperator.setId(2L);
+            adminOperator.setRole("ADMIN");
             when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(userMapper.selectById(2L)).thenReturn(adminOperator);
 
             readerService.updateReader(1L, 2L, true, null, null, null, null, "LIBRARIAN", "DISABLED", 200, 10);
 
             verify(userMapper).updateById(argThat(u ->
                     "LIBRARIAN".equals(u.getRole()) && "DISABLED".equals(u.getStatus())));
+        }
+
+        @Test
+        @DisplayName("updateReader - LIBRARIAN 不可修改角色，禁止自我/他人提权为 ADMIN")
+        void updateReader_librarianCannotEscalateRole() {
+            // 安全修复回归测试: isAdmin 对 LIBRARIAN 为 true(可编辑基本信息)，
+            // 但敏感字段必须由严格 ADMIN 操作；LIBRARIAN 传入 role=ADMIN 必须被拒绝。
+            User librarianOperator = new User();
+            librarianOperator.setId(2L);
+            librarianOperator.setRole("LIBRARIAN");
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(userMapper.selectById(2L)).thenReturn(librarianOperator);
+
+            assertThrows(ForbiddenException.class,
+                    () -> readerService.updateReader(1L, 2L, true, null, null, null, null,
+                            "ADMIN", null, null, null));
+
+            // 角色未被篡改，且未触发任何写库
+            assertEquals("READER", testReader.getRole());
+            verify(userMapper, never()).updateById(any(User.class));
+        }
+
+        @Test
+        @DisplayName("updateReader - LIBRARIAN 仍可修改他人基本信息(不含敏感字段)")
+        void updateReader_librarianCanEditBasicInfo() {
+            // 安全修复回归测试: 确认修复未误伤 LIBRARIAN 编辑读者基本信息的能力。
+            User librarianOperator = new User();
+            librarianOperator.setId(2L);
+            librarianOperator.setRole("LIBRARIAN");
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(userMapper.selectById(2L)).thenReturn(librarianOperator);
+
+            readerService.updateReader(1L, 2L, true, "李四", null, null, null, null, null, null, null);
+
+            verify(userMapper).updateById(argThat(u -> "李四".equals(u.getRealName())
+                    && "READER".equals(u.getRole())));
         }
     }
 

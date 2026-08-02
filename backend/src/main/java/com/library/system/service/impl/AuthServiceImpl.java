@@ -153,10 +153,19 @@ public class AuthServiceImpl implements AuthService {
             throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效"); 
         }
 
+        // 安全修复: 显式检查 Refresh Token 是否已被吊销。
+        // /auth/refresh 位于 JwtFilter.PUBLIC_PATHS，过滤器不会执行黑名单校验，
+        // 必须在此显式检查，否则已轮换/登出的旧 Refresh Token 可在自然过期前被无限重放，
+        // 导致 Token 轮换防护失效（被盗令牌无法吊销）。
+        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
+        if (oldJti != null && tokenBlacklistService.isBlacklisted(Constants.Token.BLACKLIST_PREFIX + oldJti)) {
+            log.warn("已吊销的Refresh Token被重放: jti={}", oldJti);
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已被吊销");
+        }
+
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
         // 将旧Refresh Token加入黑名单（轮换）
-        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
         if (oldJti != null) {
             String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
             long remainingTtl = getTokenRemainingTtl(refreshToken);

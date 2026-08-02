@@ -36,9 +36,11 @@ CREATE TABLE IF NOT EXISTS `sys_user` (
     INDEX `idx_credit_score` (`credit_score`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='系统用户表';
 
+-- 安全修复: 原种子口令使用 "password" 的公开 bcrypt 哈希（自动化扫描器可秒破，构成预认证管理员接管）。
+-- 已替换为强随机口令哈希。初始密码: LibAdmin_PlsRotate_2026! —— 首次登录后请立即修改！
 INSERT IGNORE INTO `sys_user` (`id`, `username`, `password`, `real_name`, `role`, `status`) VALUES
-(1, 'admin', '$2a$10$N.zmdr9k7uOCQb376NoUnuTJ8iAt6Z5EHsM8lE9lBOsl7iKTVKIUi', '系统管理员', 'ADMIN', 'NORMAL'),
-(2, 'librarian', '$2a$10$N.zmdr9k7uOCQb376NoUnuTJ8iAt6Z5EHsM8lE9lBOsl7iKTVKIUi', '图书管理员', 'LIBRARIAN', 'NORMAL');
+(1, 'admin', '$2b$10$Hy1/ViJhnQJO.Gw.FfypV.PcBU7LI8EF.NA7KSB6Ycv.rx4MmCxJK', '系统管理员', 'ADMIN', 'NORMAL'),
+(2, 'librarian', '$2b$10$Hy1/ViJhnQJO.Gw.FfypV.PcBU7LI8EF.NA7KSB6Ycv.rx4MmCxJK', '图书管理员', 'LIBRARIAN', 'NORMAL');
 
 -- ============================================================
 -- 2. 图书分类表

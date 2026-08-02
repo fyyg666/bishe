@@ -1,6 +1,7 @@
 package com.library.system.service;
 
 import com.library.system.base.BaseTest;
+import com.library.system.common.Constants;
 import com.library.system.dto.LoginRequest;
 import com.library.system.dto.RegisterRequest;
 import com.library.system.dto.LoginResponse;
@@ -296,6 +297,25 @@ class AuthServiceTest extends BaseTest {
 
             assertThrows(BusinessException.class,
                     () -> authService.refreshToken("valid-refresh"));
+        }
+
+        @Test
+        @DisplayName("refreshToken - 已吊销(黑名单)的刷新令牌应被拒绝，不再签发新令牌")
+        void refreshToken_blacklisted_shouldThrowAndNotIssueNewToken() {
+            // 安全修复回归测试: /auth/refresh 不经过 JwtFilter 黑名单校验，
+            // AuthService.refreshToken 必须自行检查，否则被盗令牌可无限重放。
+            when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            when(jwtUtils.getJtiFromToken("valid-refresh")).thenReturn("old-jti");
+            when(tokenBlacklistService.isBlacklisted(Constants.Token.BLACKLIST_PREFIX + "old-jti"))
+                    .thenReturn(true);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("valid-refresh"));
+
+            // 关键: 不应签发任何新令牌，也不应再次写入黑名单
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
+            verify(jwtUtils, never()).generateRefreshToken(anyLong(), anyString());
+            verify(tokenBlacklistService, never()).addToBlacklist(anyString(), anyLong());
         }
     }
 

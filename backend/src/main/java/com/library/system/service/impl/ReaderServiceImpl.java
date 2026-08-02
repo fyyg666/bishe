@@ -201,17 +201,29 @@ public class ReaderServiceImpl implements ReaderService {
 
         // 管理员可修改的内容
         if (isAdmin) {
-            if (role != null) {
-                user.setRole(role);
-            }
-            if (status != null) {
-                user.setStatus(status);
-            }
-            if (creditScore != null) {
-                user.setCreditScore(creditScore);
-            }
-            if (maxBorrowCount != null) {
-                user.setMaxBorrowCount(maxBorrowCount);
+            // 安全修复: 角色/状态/信用积分/借阅上限属于敏感字段，仅严格 ADMIN 可修改。
+            // isAdmin 由 isCurrentUserAdmin 计算（含 LIBRARIAN），LIBRARIAN 可编辑读者基本信息，
+            // 但不得修改这些敏感字段——否则 LIBRARIAN 可将自身或他人 role 设为 ADMIN，构成权限提升。
+            User operator = isSelf ? user : userMapper.selectById(currentUserId);
+            boolean isStrictAdmin = operator != null && Constants.Role.ADMIN.equals(operator.getRole());
+            if (!isStrictAdmin) {
+                if (role != null || status != null || creditScore != null || maxBorrowCount != null) {
+                    throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION,
+                            "仅管理员可修改角色/状态/信用积分/借阅上限");
+                }
+            } else {
+                if (role != null) {
+                    user.setRole(role);
+                }
+                if (status != null) {
+                    user.setStatus(status);
+                }
+                if (creditScore != null) {
+                    user.setCreditScore(creditScore);
+                }
+                if (maxBorrowCount != null) {
+                    user.setMaxBorrowCount(maxBorrowCount);
+                }
             }
         }
 

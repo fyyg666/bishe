@@ -109,6 +109,9 @@ class BorrowServiceTest extends BaseTest {
         testRule.setDeleted(0);
 
         lenient().when(borrowRuleService.getRuleEntity(anyString(), anyString())).thenReturn(testRule);
+        // 安全修复回归: BorrowServiceImpl 现在检查 updateById 返回值(乐观锁冲突检测)，
+        // 默认让记录更新成功(返回1)；验证并发冲突的测试在方法内覆盖为0。
+        lenient().when(borrowRecordMapper.updateById(any(BorrowRecord.class))).thenReturn(1);
 
         testUser = new User();
         testUser.setId(1L);
@@ -309,6 +312,23 @@ class BorrowServiceTest extends BaseTest {
             assertThrows(BusinessException.class,
                     () -> borrowService.returnBook(1L, 100L));
         }
+
+        @Test
+        @DisplayName("还书失败 - 借阅记录被并发修改(乐观锁冲突)抛异常，避免库存虚增")
+        void returnBook_whenConcurrentUpdate_shouldThrow() {
+            // 安全修复回归测试: updateById 返回0(乐观锁冲突，如并发续借先行提交)必须抛异常回滚，
+            // 否则会照常增加库存、扣减借阅数，而记录状态仍为 BORROWING，造成库存虚增/重复归还。
+            when(borrowRecordMapper.selectBorrowWithJoinById(100L)).thenReturn(testRecord);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(borrowRecordMapper.updateById(any(BorrowRecord.class))).thenReturn(0);
+
+            assertThrows(BusinessException.class,
+                    () -> borrowService.returnBook(1L, 100L));
+            // 关键: 库存与借阅数不应被更新(因记录更新失败应回滚)
+            verify(bookMapper, never()).updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt());
+            verify(userMapper, never()).updateBorrowCount(anyLong(), anyInt(), anyInt());
+        }
     }
 
     @Nested
@@ -356,6 +376,20 @@ class BorrowServiceTest extends BaseTest {
 
             assertNotNull(response);
             verify(borrowRecordMapper).updateById(any(BorrowRecord.class));
+        }
+
+        @Test
+        @DisplayName("续借失败 - 借阅记录被并发修改(乐观锁冲突)抛异常，避免假成功")
+        void renewBook_whenConcurrentUpdate_shouldThrow() {
+            // 安全修复回归测试: 续借 updateById 返回0时必须抛异常，
+            // 否则向用户返回"续借成功"但实际未生效，后续按原到期日计算逾期罚款。
+            when(borrowRecordMapper.selectBorrowWithJoinById(100L)).thenReturn(testRecord);
+            when(borrowRecordMapper.updateById(any(BorrowRecord.class))).thenReturn(0);
+
+            assertThrows(BusinessException.class,
+                    () -> borrowService.renewBook(1L, 100L, 14));
+            // 关键: 不应签发"续借成功"通知(实际未续借成功)
+            verify(notificationService, never()).createNotification(anyLong(), anyString(), anyString(), anyString(), any());
         }
     }
 
