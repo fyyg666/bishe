@@ -6,6 +6,7 @@ import com.library.system.dto.BookRequest;
 import com.library.system.dto.BookResponse;
 import com.library.system.dto.PageResult;
 import com.library.system.entity.Book;
+import com.library.system.enums.ErrorCode;
 import com.library.system.exception.BusinessException;
 import com.library.system.exception.ResourceNotFoundException;
 import com.library.system.mapper.BookMapper;
@@ -181,6 +182,56 @@ class BookServiceTest extends BaseTest {
 
             assertThrows(ResourceNotFoundException.class,
                     () -> bookService.updateBook(999L, bookRequest));
+        }
+
+        /**
+         * 边界用例：当新总数小于已借出数量时，可借数量会变为负数。
+         * 此分支防止库存超卖，是业务关键不变量，原先缺少覆盖。
+         */
+        @Test
+        @DisplayName("更新图书 - 新总数小于已借出数量应抛 BOOK_STOCK_ERROR")
+        void updateBook_whenNewTotalLessThanBorrowed_shouldThrowStockError() {
+            // testBook: totalCount=10, availableCount=8 → 已借出 2 本
+            testBook.setTotalCount(10);
+            testBook.setAvailableCount(8);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+
+            // 新总数=1，diff=1-10=-9，newAvailable=8-9=-1 < 0 → 应抛异常
+            bookRequest.setTotalCount(1);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, bookRequest));
+            assertEquals(ErrorCode.BOOK_STOCK_ERROR, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("可借数量不能为负数"));
+            verify(bookMapper, never()).updateById(any());
+        }
+
+        @Test
+        @DisplayName("更新图书 - 新总数等于已借出数量应允许（边界：可借=0）")
+        void updateBook_whenNewTotalEqualsBorrowed_shouldSucceed() {
+            // testBook: totalCount=10, availableCount=8 → 已借出 2 本
+            testBook.setTotalCount(10);
+            testBook.setAvailableCount(8);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(1);
+
+            // 新总数=2，diff=2-10=-8，newAvailable=8-8=0 → 边界，应通过
+            bookRequest.setTotalCount(2);
+
+            BookResponse response = bookService.updateBook(1L, bookRequest);
+            assertNotNull(response);
+            verify(bookMapper).updateById(any(Book.class));
+        }
+
+        @Test
+        @DisplayName("更新图书 - 并发修改（updateById 返回 0）应抛 CONCURRENT_OPERATION")
+        void updateBook_whenConcurrentModification_shouldThrow() {
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(bookMapper.updateById(any(Book.class))).thenReturn(0); // 乐观锁失败
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> bookService.updateBook(1L, bookRequest));
+            assertEquals(ErrorCode.CONCURRENT_OPERATION, ex.getErrorCode());
         }
     }
 

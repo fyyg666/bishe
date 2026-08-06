@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -255,7 +256,7 @@ class ReaderServiceTest extends BaseTest {
         }
 
         @Test
-        @DisplayName("resetPassword - 成功重置为默认密码")
+        @DisplayName("resetPassword - 成功重置为随机密码")
         void resetPassword_success() {
             when(userMapper.selectById(1L)).thenReturn(testReader);
 
@@ -271,6 +272,58 @@ class ReaderServiceTest extends BaseTest {
 
             assertThrows(ResourceNotFoundException.class,
                     () -> readerService.resetPassword(999L));
+        }
+
+        /**
+         * SEC-HIGH 修复核心回归用例：resetPassword 必须使用 12 位随机密码，
+         * 不得回退为硬编码 "123456"。
+         */
+        @Test
+        @DisplayName("resetPassword - 重置后密码必须为12位随机安全字符（不得为'123456'）")
+        void resetPassword_shouldSetRandomSecurePassword_notHardcoded() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            // 让 encode 透传明文，便于断言实际生成的密码
+            when(passwordEncoder.encode(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+            readerService.resetPassword(1L);
+
+            ArgumentCaptor<User> captor = ArgumentCaptor.forClass(User.class);
+            verify(userMapper).updateById(captor.capture());
+            String newPassword = captor.getValue().getPassword();
+
+            // 长度不变量
+            assertEquals(12, newPassword.length(),
+                    "重置密码长度必须为 12 位，实际: " + newPassword);
+            // 不得回退为历史漏洞值
+            assertNotEquals("123456", newPassword, "重置密码回退为弱密码 '123456'");
+            assertNotEquals("encoded-password", newPassword);
+            // 仅含安全字符集（排除 0/O/1/l/I 等易混淆字符）
+            String safeCharset =
+                    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#$%";
+            for (char c : newPassword.toCharArray()) {
+                assertTrue(safeCharset.indexOf(c) >= 0,
+                        "重置密码包含非安全字符 '" + c + "'，密码: " + newPassword);
+            }
+        }
+
+        @Test
+        @DisplayName("resetPassword - 多次重置应生成不同密码（随机性不变量）")
+        void resetPassword_multipleCalls_shouldProduceDifferentPasswords() {
+            when(userMapper.selectById(1L)).thenReturn(testReader);
+            when(passwordEncoder.encode(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+            java.util.Set<String> generated = new java.util.HashSet<>();
+            for (int i = 0; i < 10; i++) {
+                readerService.resetPassword(1L);
+            }
+            ArgumentCaptor<User> captor = ArgumentCaptor.forClass(User.class);
+            verify(userMapper, times(10)).updateById(captor.capture());
+            // captor.getAllValues() 按调用顺序返回全部 10 次捕获值
+            for (User u : captor.getAllValues()) {
+                generated.add(u.getPassword());
+            }
+            assertTrue(generated.size() > 1,
+                    "10 次重置生成相同密码，随机性失效: " + generated);
         }
     }
 
