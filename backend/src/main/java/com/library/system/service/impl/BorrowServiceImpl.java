@@ -107,7 +107,7 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse returnBook(Long userId, Long borrowId) {
-        String lockKey = "borrow:return:" + borrowId;
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
@@ -159,7 +159,7 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse renewBook(Long userId, Long borrowId, Integer days) {
-        String lockKey = "borrow:renew:" + borrowId;
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {

@@ -286,6 +286,23 @@ class BorrowServiceTest extends BaseTest {
         }
 
         @Test
+        @DisplayName("还书应使用统一的borrow:record锁键（与续借共享，防止竞态条件）")
+        void returnBook_shouldUseUnifiedLockKey() {
+            when(borrowRecordMapper.selectBorrowWithJoinById(100L)).thenReturn(testRecord);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(userMapper.updateBorrowCount(anyLong(), anyInt(), anyInt())).thenReturn(1);
+            when(bookMapper.updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(1);
+            doNothing().when(creditService).processReturnCredit(anyLong(), anyLong(), anyInt(), any(), any());
+
+            borrowService.returnBook(1L, 100L);
+
+            // FIXED: 此前returnBook用"borrow:return:"、renewBook用"borrow:renew:"，
+            // 不同锁键导致并发归还+续借可破坏借阅记录状态。现统一为"borrow:record:"
+            verify(redissonClient).getLock("borrow:record:100");
+        }
+
+        @Test
         @DisplayName("还书失败 - 图书不属于该用户")
         void returnBook_whenNotOwned_shouldThrowException() {
             BorrowRecord otherRecord = new BorrowRecord();

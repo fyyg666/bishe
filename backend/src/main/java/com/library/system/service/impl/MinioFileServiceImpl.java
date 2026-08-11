@@ -45,16 +45,17 @@ public class MinioFileServiceImpl implements FileService {
 
         try {
             ensureBucketExists();
-            InputStream inputStream = file.getInputStream();
-            minioClient.putObject(
-                    PutObjectArgs.builder()
-                            .bucket(minioConfig.getBucketName())
-                            .object(objectKey)
-                            .stream(inputStream, file.getSize(), -1)
-                            .contentType(file.getContentType())
-                            .build()
-            );
-            inputStream.close();
+            // FIXED: 使用try-with-resources确保InputStream在putObject异常时也被关闭，防止文件描述符泄漏
+            try (InputStream inputStream = file.getInputStream()) {
+                minioClient.putObject(
+                        PutObjectArgs.builder()
+                                .bucket(minioConfig.getBucketName())
+                                .object(objectKey)
+                                .stream(inputStream, file.getSize(), -1)
+                                .contentType(file.getContentType())
+                                .build()
+                );
+            }
             log.info("文件上传成功: objectKey={}, size={}", objectKey, file.getSize());
             return objectKey;
         } catch (Exception e) {

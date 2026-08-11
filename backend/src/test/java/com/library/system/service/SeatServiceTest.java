@@ -66,6 +66,9 @@ class SeatServiceTest extends BaseTest {
     @Mock
     private SeatReservationService seatReservationService;
 
+    @Mock
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
     @InjectMocks
     private SeatServiceImpl seatService;
 
@@ -272,6 +275,37 @@ class SeatServiceTest extends BaseTest {
 
             assertThrows(ForbiddenException.class,
                     () -> seatService.checkIn(2L, 100L));
+        }
+
+        @Test
+        @DisplayName("签到 - 超时签到应标记VIOLATED并持久化（不被事务回滚撤销）")
+        void checkIn_expired_shouldMarkViolatedAndPersist() {
+            // 构造一个已超过30分钟签到窗口的预约
+            SeatReservation expiredReservation = SeatReservation.builder()
+                    .id(200L)
+                    .userId(1L)
+                    .username("reader1")
+                    .seatNumber("A01")
+                    .reservationDate(LocalDate.now())
+                    .startTime(LocalTime.now().minusMinutes(45))
+                    .endTime(LocalTime.now().plusHours(1))
+                    .status("PENDING")
+                    .deleted(0)
+                    .build();
+            when(seatReservationMapper.selectById(200L)).thenReturn(expiredReservation);
+            when(seatReservationMapper.updateById(any(SeatReservation.class))).thenReturn(1);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+
+            // 应抛出异常告知用户签到已失效
+            assertThrows(BusinessException.class,
+                    () -> seatService.checkIn(1L, 200L));
+
+            // FIXED: 此前@Transactional回滚导致VIOLATED状态和违约计数丢失
+            // 验证VIOLATED状态已被持久化（通过REQUIRES_NEW事务提交）
+            verify(seatReservationMapper).updateById(
+                    argThat(r -> "VIOLATED".equals(r.getStatus())));
+            // 验证违约计数已增加
+            verify(userMapper).incrementViolationCount(eq(1L), anyInt(), any(LocalDateTime.class));
         }
 
         @Test

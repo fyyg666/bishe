@@ -155,10 +155,16 @@ public class AuthServiceImpl implements AuthService {
 
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
-        // 将旧Refresh Token加入黑名单（轮换）
+        // 检查Refresh Token是否已被吊销（防止重放攻击）
+        // FIXED: 此前仅写入黑名单从不校验，被盗的refresh token可无限重放直至自然过期
         String oldJti = jwtUtils.getJtiFromToken(refreshToken);
         if (oldJti != null) {
             String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
+            if (tokenBlacklistService.isBlacklisted(oldBlacklistKey)) {
+                log.warn("Refresh Token已被吊销，拒绝刷新: jti={}", oldJti);
+                throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已失效，请重新登录");
+            }
+            // 将旧Refresh Token加入黑名单（轮换）
             long remainingTtl = getTokenRemainingTtl(refreshToken);
             if (remainingTtl > 0) {
                 tokenBlacklistService.addToBlacklist(oldBlacklistKey, remainingTtl);
@@ -169,6 +175,10 @@ public class AuthServiceImpl implements AuthService {
         User user = userMapper.selectById(userId);
         if (user == null) {
             throw new ResourceNotFoundException(ErrorCode.READER_NOT_FOUND, "用户不存在");
+        }
+        // FIXED: 此前未检查用户状态，被禁用的用户仍可通过refresh token无限续期
+        if (Constants.UserStatus.DISABLED.equals(user.getStatus())) {
+            throw new ForbiddenException(ErrorCode.ACCOUNT_DISABLED, "账户已被禁用");
         }
 
         // 使用数据库中的最新role和username生成新Token

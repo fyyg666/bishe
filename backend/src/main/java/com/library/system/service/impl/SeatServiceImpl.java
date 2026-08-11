@@ -25,7 +25,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -53,6 +56,7 @@ public class SeatServiceImpl implements SeatService {
     private final DistributedLockTemplate lockTemplate;
     private final NotificationService notificationService;
     private final ReadingRoomMapper readingRoomMapper;
+    private final PlatformTransactionManager transactionManager;
     private final SysConfigService sysConfigService;
 
     // 时间格式化器
@@ -211,10 +215,9 @@ public class SeatServiceImpl implements SeatService {
                 throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "签到时间未到，请在预约开始前15分钟内签到");
             }
             if (now.isAfter(reservationStart.plusMinutes(30))) {
-                reservation.setStatus(Constants.ReservationStatus.VIOLATED); 
-                seatReservationMapper.updateById(reservation);
-                // 增加用户违约次数并检查封禁
-                incrementUserViolation(userId);
+                // FIXED: 此前在@Transactional方法内先写VIOLATED状态再抛异常，导致写入被回滚，
+                // 违约状态和违约次数丢失。改用REQUIRES_NEW独立事务提交违约标记。
+                markReservationViolated(reservation, userId);
                 throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "已超过签到时间，预约已失效");
             }
 
@@ -369,6 +372,20 @@ public class SeatServiceImpl implements SeatService {
             freshUser.setBanUntil(null);
             userMapper.updateById(freshUser);
         }
+    }
+
+    /**
+     * 在独立事务中标记预约为VIOLATED并增加用户违约次数。
+     * 使用REQUIRES_NEW确保违约标记在外层事务回滚时仍然提交。
+     */
+    private void markReservationViolated(SeatReservation reservation, Long userId) {
+        TransactionTemplate tt = new TransactionTemplate(transactionManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tt.executeWithoutResult(status -> {
+            reservation.setStatus(Constants.ReservationStatus.VIOLATED);
+            seatReservationMapper.updateById(reservation);
+            incrementUserViolation(userId);
+        });
     }
 
     /**

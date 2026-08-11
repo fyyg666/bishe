@@ -19,6 +19,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 
+import java.time.LocalDateTime;
+
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -267,6 +269,9 @@ class AuthServiceTest extends BaseTest {
             lenient().when(jwtUtils.getRoleFromToken("valid-refresh")).thenReturn("READER");
             when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
             when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(1L);
+            when(jwtUtils.getJtiFromToken("valid-refresh")).thenReturn("jti-valid-001");
+            when(jwtUtils.getExpirationDateFromToken("valid-refresh")).thenReturn(LocalDateTime.now().plusHours(1));
+            when(tokenBlacklistService.isBlacklisted("blacklist:jti-valid-001")).thenReturn(false);
             when(jwtUtils.generateAccessToken(1L, "testuser", "READER")).thenReturn("new-access-token");
             when(jwtUtils.generateRefreshToken(1L, "testuser")).thenReturn("new-refresh-token");
             when(userMapper.selectById(1L)).thenReturn(testUser);
@@ -276,6 +281,44 @@ class AuthServiceTest extends BaseTest {
             assertNotNull(response);
             assertEquals("new-access-token", response.getAccessToken());
             assertEquals("new-refresh-token", response.getRefreshToken());
+            // 验证旧token被加入黑名单（轮换）
+            verify(tokenBlacklistService).addToBlacklist(eq("blacklist:jti-valid-001"), anyLong());
+        }
+
+        @Test
+        @DisplayName("refreshToken - 已被吊销的刷新令牌应拒绝（防止重放攻击）")
+        void refreshToken_blacklisted_shouldThrow() {
+            when(jwtUtils.validateToken("replayed-refresh")).thenReturn(true);
+            when(jwtUtils.getUserIdFromToken("replayed-refresh")).thenReturn(1L);
+            when(jwtUtils.getJtiFromToken("replayed-refresh")).thenReturn("jti-replayed-001");
+            when(tokenBlacklistService.isBlacklisted("blacklist:jti-replayed-001")).thenReturn(true);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("replayed-refresh"));
+
+            // 验证未签发新token
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
+            verify(jwtUtils, never()).generateRefreshToken(anyLong(), anyString());
+        }
+
+        @Test
+        @DisplayName("refreshToken - 被禁用用户不应能刷新令牌")
+        void refreshToken_disabledUser_shouldThrow() {
+            User disabledUser = new User();
+            disabledUser.setId(2L);
+            disabledUser.setUsername("disabled");
+            disabledUser.setStatus("DISABLED");
+
+            when(jwtUtils.validateToken("disabled-refresh")).thenReturn(true);
+            when(jwtUtils.getUserIdFromToken("disabled-refresh")).thenReturn(2L);
+            when(jwtUtils.getJtiFromToken("disabled-refresh")).thenReturn("jti-disabled-001");
+            when(tokenBlacklistService.isBlacklisted("blacklist:jti-disabled-001")).thenReturn(false);
+            when(userMapper.selectById(2L)).thenReturn(disabledUser);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("disabled-refresh"));
+
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
         }
 
         @Test
