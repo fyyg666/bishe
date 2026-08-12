@@ -16,6 +16,7 @@ import org.redisson.api.RedissonClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -41,14 +42,17 @@ public class ScheduledTaskServiceImpl {
     private final CreditService creditService;
     private final RedissonClient redissonClient;
     private final NotificationService notificationService;
+    private final TransactionTemplate transactionTemplate;
 
     /**
      * 任务1：每日凌晨1点 - 逾期检查
      * 将所有已超期的BORROWING记录标记为OVERDUE
      */
     @Scheduled(cron = "0 0 1 * * ?")
-    @Transactional(rollbackFor = Exception.class)
     public void checkOverdueBooks() {
+        // FIXED: 移除方法级 @Transactional。原实现把整批逾期记录放在一个事务里，
+        // 任一条 updateById 抛异常就会把已标记的记录全部回滚。改为逐条独立事务，
+        // 单条失败不影响其他记录。
         String lockKey = "scheduled:overdue-check";
         RLock lock = redissonClient.getLock(lockKey);
         try {
@@ -62,9 +66,16 @@ public class ScheduledTaskServiceImpl {
 
                 int count = 0;
                 for (BorrowRecord record : overdueRecords) {
-                    record.setStatus(Constants.BorrowStatus.OVERDUE);
-                    borrowRecordMapper.updateById(record);
-                    count++;
+                    try {
+                        transactionTemplate.executeWithoutResult(status -> {
+                            record.setStatus(Constants.BorrowStatus.OVERDUE);
+                            borrowRecordMapper.updateById(record);
+                        });
+                        count++;
+                    } catch (Exception e) {
+                        log.warn("标记逾期记录失败，跳过: borrowId={}", record.getId(), e);
+                        continue;
+                    }
 
                     try {
                         notificationService.createNotification(record.getUserId(), "图书逾期提醒",
@@ -88,8 +99,11 @@ public class ScheduledTaskServiceImpl {
      * 扫描超时未签到的预约，标记VIOLATED并扣分
      */
     @Scheduled(cron = "0 */15 * * * ?")
-    @Transactional(rollbackFor = Exception.class)
     public void checkExpiredReservations() {
+        // FIXED: 移除方法级 @Transactional。原实现把整批过期预约放在一个事务里，
+        // creditService.deductCredit 内部使用乐观锁更新积分，并发场景下若某用户积分版本号
+        // 不匹配会抛 CREDIT_ADJUST_FAILED，导致整个事务被标记 rollback-only，已处理的预约
+        // 全部回滚、座位无法释放。改为逐条独立事务 + try/catch，单条失败仅跳过该条。
         String lockKey = "scheduled:expired-reservation";
         RLock lock = redissonClient.getLock(lockKey);
         try {
@@ -101,15 +115,25 @@ public class ScheduledTaskServiceImpl {
                         .apply("CONCAT(reservation_date, ' ', start_time) < DATE_ADD(NOW(), INTERVAL -30 MINUTE)");
 
                 List<SeatReservation> expiredList = seatReservationMapper.selectList(wrapper);
+                int processed = 0;
                 for (SeatReservation reservation : expiredList) {
-                    creditService.deductCredit(reservation.getUserId(),
-                            2, "NO_SHOW", "预约未签到扣除积分",
-                            reservation.getId(), "SEAT_RESERVATION");
-                    userMapper.incrementViolationCount(reservation.getUserId(),
-                            Constants.SeatLimit.VIOLATION_THRESHOLD,
-                            LocalDateTime.now().plusHours(72));
-                    reservation.setStatus(Constants.ReservationStatus.VIOLATED);
-                    seatReservationMapper.updateById(reservation);
+                    try {
+                        transactionTemplate.executeWithoutResult(status -> {
+                            creditService.deductCredit(reservation.getUserId(),
+                                    2, "NO_SHOW", "预约未签到扣除积分",
+                                    reservation.getId(), "SEAT_RESERVATION");
+                            userMapper.incrementViolationCount(reservation.getUserId(),
+                                    Constants.SeatLimit.VIOLATION_THRESHOLD,
+                                    LocalDateTime.now().plusHours(72));
+                            reservation.setStatus(Constants.ReservationStatus.VIOLATED);
+                            seatReservationMapper.updateById(reservation);
+                        });
+                        processed++;
+                    } catch (Exception e) {
+                        log.warn("处理过期预约失败，跳过: reservationId={}, userId={}",
+                                reservation.getId(), reservation.getUserId(), e);
+                        continue;
+                    }
 
                     try {
                         notificationService.createNotification(reservation.getUserId(), "预约未签到提醒",
@@ -119,7 +143,7 @@ public class ScheduledTaskServiceImpl {
                         log.warn("预约过期通知发送失败: userId={}, reservationId={}", reservation.getUserId(), reservation.getId(), e);
                     }
                 }
-                log.debug("定时任务 - 预约过期检查完成，处理{}条", expiredList.size());
+                log.debug("定时任务 - 预约过期检查完成，处理{}条", processed);
             }
         } catch (Exception e) {
             log.error("定时任务-预约过期检查异常", e);

@@ -17,6 +17,7 @@ import com.library.system.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
@@ -122,8 +123,12 @@ public class BookReservationServiceImpl implements BookReservationService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void notifyNextInQueue(Long bookId) {
+        // FIXED: 原 propagation=REQUIRED 会加入归还事务。归还流程在 try/catch 中调用本方法，
+        // 意图是“通知失败不影响归还”。但 REQUIRED 下若本方法抛异常，共享事务被标记 rollback-only，
+        // 归还事务随后也会回滚（UnexpectedRollbackException），导致归还失效、库存不增。
+        // 改为 REQUIRES_NEW：通知在独立事务中提交/回滚，归还事务不受其异常影响，try/catch 才真正生效。
         LambdaQueryWrapper<BookReservation> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(BookReservation::getBookId, bookId)
                .eq(BookReservation::getStatus, Constants.ReservationStatus.PENDING)

@@ -6,6 +6,16 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.function.Consumer;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.when;
 
 /**
  * 测试基类 - 提供通用日志和初始化能力
@@ -38,5 +48,25 @@ public abstract class BaseTest {
      */
     protected String uniqueUsername() {
         return "user_" + System.nanoTime();
+    }
+
+    /**
+     * 配置 TransactionTemplate mock：让 execute / executeWithoutResult 真正执行回调，
+     * 模拟“事务内执行”以便单测能验证回调中的 mapper 调用与异常传播。
+     * <p>
+     * 用于服务层“锁内显式提交事务”改造后的单测：被测代码通过 transactionTemplate.execute(...)
+     * 包裹写库逻辑，单测需要回调真实执行才能验证行为。
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    protected void mockTransactionTemplate(TransactionTemplate transactionTemplate) {
+        lenient().when(transactionTemplate.execute(any())).thenAnswer(invocation -> {
+            TransactionCallback<?> callback = invocation.getArgument(0);
+            return callback.doInTransaction(null);
+        });
+        lenient().doAnswer(invocation -> {
+            Consumer<TransactionStatus> action = invocation.getArgument(0);
+            action.accept(null);
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
     }
 }

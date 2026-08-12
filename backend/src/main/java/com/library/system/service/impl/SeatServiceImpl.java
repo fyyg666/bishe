@@ -26,6 +26,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -54,6 +55,7 @@ public class SeatServiceImpl implements SeatService {
     private final NotificationService notificationService;
     private final ReadingRoomMapper readingRoomMapper;
     private final SysConfigService sysConfigService;
+    private final TransactionTemplate transactionTemplate;
 
     // 时间格式化器
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm");
@@ -116,14 +118,18 @@ public class SeatServiceImpl implements SeatService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeatReservationResponse reserveSeat(Long userId, SeatReservationRequest request) {
         // 座位号归一化：转大写（兼容 a05 → A05 等变体，但不处理横线因为数据库存储带横线的格式如 A-01）
         if (request.getSeatNumber() != null) {
             request.setSeatNumber(request.getSeatNumber().toUpperCase());
         }
         String lockKey = "seat:reserve:" + request.getSeatNumber() + ":" + request.getReservationDate();
-        
+
+        // FIXED: 原方法标注 @Transactional，锁在 executeWithLock 的 finally 中释放，
+        // 但事务提交发生在方法返回之后（Spring 事务切面），导致“锁释放先于事务提交”的时间窗口。
+        // 并发的第二个请求在此窗口内拿到锁、读取到未提交的旧数据，冲突检查通过，造成同一座位
+        // 同一时段被重复预约（双订）。改为：移除方法级 @Transactional，在锁内用
+        // transactionTemplate.execute 显式提交事务，确保 INSERT 落库后锁才释放。
         return lockTemplate.executeWithLock(lockKey, () -> {
             // 验证用户
             User user = validateUser(userId);
@@ -134,62 +140,69 @@ public class SeatServiceImpl implements SeatService {
             // 解析并验证时间
             ReservationTime time = parseAndValidateTime(request);
 
-            // 检查冲突和限制
-            checkConflictsAndLimits(userId, request.getSeatNumber(), time);
+            // 冲突检查 + 写入在同一事务内完成，事务在锁内提交
+            return transactionTemplate.execute(status -> {
+                // 检查冲突和限制
+                checkConflictsAndLimits(userId, request.getSeatNumber(), time);
 
-            // 创建预约记录
-            SeatReservation reservation = createReservation(user, request, time);
+                // 创建预约记录
+                SeatReservation reservation = createReservation(user, request, time);
 
-            log.info("座位预约成功: user={}, seat={}, date={} {}-{}",
-                    user.getUsername(), request.getSeatNumber(), 
-                    time.date(), time.startTime(), time.endTime());
+                log.info("座位预约成功: user={}, seat={}, date={} {}-{}",
+                        user.getUsername(), request.getSeatNumber(),
+                        time.date(), time.startTime(), time.endTime());
 
-            notificationService.createNotification(user.getId(), "座位预约成功",
-                    "您已预约座位" + request.getSeatNumber() + "（" + time.date() + " " + time.startTime() + "-" + time.endTime() + "），请按时签到",
-                    "SEAT_RESERVATION", reservation.getId());
+                notificationService.createNotification(user.getId(), "座位预约成功",
+                        "您已预约座位" + request.getSeatNumber() + "（" + time.date() + " " + time.startTime() + "-" + time.endTime() + "），请按时签到",
+                        "SEAT_RESERVATION", reservation.getId());
 
-            return convertToResponse(reservation);
+                return convertToResponse(reservation);
+            });
         });
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public void cancelReservation(Long userId, Long reservationId) {
-        String lockKey = "seat:cancel:" + reservationId;
+        // FIXED: 与 checkIn 使用相同锁键，避免取消与签到并发操作同一预约时状态互相覆盖。
+        // 同时移除方法级 @Transactional，改为锁内显式提交事务（同 reserveSeat）。
+        String lockKey = "seat:reservation:" + reservationId;
 
         lockTemplate.executeWithLock(lockKey, () -> {
-            SeatReservation reservation = seatReservationMapper.selectById(reservationId);
-            if (reservation == null || reservation.getDeleted() == 1) {
-                throw new ResourceNotFoundException(ErrorCode.SEAT_RESERVATION_NOT_FOUND, "预约记录不存在");
-            }
-            if (!reservation.getUserId().equals(userId)) {
-                throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此预约记录");
-            }
-            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) { 
-                throw new BusinessException(ErrorCode.SEAT_RESERVATION_CONFLICT, "只能取消待使用的预约");
-            }
+            transactionTemplate.executeWithoutResult(status -> {
+                SeatReservation reservation = seatReservationMapper.selectById(reservationId);
+                if (reservation == null || reservation.getDeleted() == 1) {
+                    throw new ResourceNotFoundException(ErrorCode.SEAT_RESERVATION_NOT_FOUND, "预约记录不存在");
+                }
+                if (!reservation.getUserId().equals(userId)) {
+                    throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此预约记录");
+                }
+                if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) {
+                    throw new BusinessException(ErrorCode.SEAT_RESERVATION_CONFLICT, "只能取消待使用的预约");
+                }
 
-            LocalDateTime reservationStart = LocalDateTime.of(
-                    reservation.getReservationDate(), reservation.getStartTime());
-            int cancelBeforeHours = sysConfigService.getIntValue("seat.cancel_before_hours", 2);
-            if (LocalDateTime.now().plusHours(cancelBeforeHours).isAfter(reservationStart)) {
-                throw new BusinessException(ErrorCode.SEAT_CANCEL_TOO_LATE,
-                        "预约开始前" + cancelBeforeHours + "小时内无法取消");
-            }
+                LocalDateTime reservationStart = LocalDateTime.of(
+                        reservation.getReservationDate(), reservation.getStartTime());
+                int cancelBeforeHours = sysConfigService.getIntValue("seat.cancel_before_hours", 2);
+                if (LocalDateTime.now().plusHours(cancelBeforeHours).isAfter(reservationStart)) {
+                    throw new BusinessException(ErrorCode.SEAT_CANCEL_TOO_LATE,
+                            "预约开始前" + cancelBeforeHours + "小时内无法取消");
+                }
 
-            reservation.setStatus(Constants.ReservationStatus.CANCELLED); 
-            reservation.setCancelReason("用户主动取消");
-            seatReservationMapper.updateById(reservation);
+                reservation.setStatus(Constants.ReservationStatus.CANCELLED);
+                reservation.setCancelReason("用户主动取消");
+                seatReservationMapper.updateById(reservation);
 
-            log.info("座位预约取消成功: userId={}, reservationId={}", userId, reservationId);
+                log.info("座位预约取消成功: userId={}, reservationId={}", userId, reservationId);
+            });
         });
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeatReservationResponse checkIn(Long userId, Long reservationId) {
-        String lockKey = "seat:checkin:" + reservationId;
-        
+        // FIXED: 与 cancelReservation 使用相同锁键，避免签到与取消并发时状态互相覆盖。
+        // 同时移除方法级 @Transactional，改为锁内显式提交事务（同 reserveSeat）。
+        String lockKey = "seat:reservation:" + reservationId;
+
         return lockTemplate.executeWithLock(lockKey, () -> {
             SeatReservation reservation = seatReservationMapper.selectById(reservationId);
             if (reservation == null || reservation.getDeleted() == 1) {
@@ -198,7 +211,7 @@ public class SeatServiceImpl implements SeatService {
             if (!reservation.getUserId().equals(userId)) {
                 throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此预约记录");
             }
-            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) { 
+            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) {
                 throw new BusinessException(ErrorCode.SEAT_RESERVATION_CONFLICT, "预约状态异常，无法签到");
             }
 
@@ -211,27 +224,31 @@ public class SeatServiceImpl implements SeatService {
                 throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "签到时间未到，请在预约开始前15分钟内签到");
             }
             if (now.isAfter(reservationStart.plusMinutes(30))) {
-                reservation.setStatus(Constants.ReservationStatus.VIOLATED); 
-                seatReservationMapper.updateById(reservation);
-                // 增加用户违约次数并检查封禁
-                incrementUserViolation(userId);
-                throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "已超过签到时间，预约已失效");
+                // FIXED: 原实现在此先 set VIOLATED + updateById + incrementUserViolation 再抛异常，
+                // 但方法标注了 @Transactional(rollbackFor=Exception.class)，抛出 BusinessException
+                // 会触发回滚，把 VIOLATED 状态和违约次数增量全部撤销，结果预约仍为 PENDING、
+                // 座位被占用且用户未被惩罚。改为先抛异常，由定时任务 checkExpiredReservations 统一
+                // 将其置为 VIOLATED 并扣分，保证状态转换与惩罚真正落库。
+                throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED,
+                        "已超过签到时间，预约已失效，将按违约处理");
             }
 
-            reservation.setStatus(Constants.ReservationStatus.CHECKED_IN); 
-            reservation.setCheckInTime(now);
-            seatReservationMapper.updateById(reservation);
+            return transactionTemplate.execute(status -> {
+                reservation.setStatus(Constants.ReservationStatus.CHECKED_IN);
+                reservation.setCheckInTime(now);
+                seatReservationMapper.updateById(reservation);
 
-            // 处理签到积分
-            creditService.processCheckInCredit(userId, reservationId);
+                // 处理签到积分
+                creditService.processCheckInCredit(userId, reservationId);
 
-            log.info("座位签到成功: userId={}, reservationId={}", userId, reservationId);
+                log.info("座位签到成功: userId={}, reservationId={}", userId, reservationId);
 
-            notificationService.createNotification(userId, "座位签到成功",
-                    "您已成功签到座位" + reservation.getSeatNumber() + "，使用结束后请记得签退",
-                    "SEAT_CHECKIN", reservationId);
+                notificationService.createNotification(userId, "座位签到成功",
+                        "您已成功签到座位" + reservation.getSeatNumber() + "，使用结束后请记得签退",
+                        "SEAT_CHECKIN", reservationId);
 
-            return convertToResponse(reservation);
+                return convertToResponse(reservation);
+            });
         });
     }
 

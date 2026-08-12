@@ -11,6 +11,7 @@ import com.library.system.mapper.BorrowRecordMapper;
 import com.library.system.mapper.SeatReservationMapper;
 import com.library.system.mapper.StatisticsDailyMapper;
 import com.library.system.mapper.UserMapper;
+import com.library.system.service.NotificationService;
 import com.library.system.service.impl.ScheduledTaskServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +21,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
@@ -54,6 +56,12 @@ class ScheduledTaskServiceTest extends BaseTest {
     @Mock
     private RLock rLock;
 
+    @Mock
+    private NotificationService notificationService;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
+
     @InjectMocks
     private ScheduledTaskServiceImpl scheduledTaskService;
 
@@ -63,6 +71,8 @@ class ScheduledTaskServiceTest extends BaseTest {
         lenient().when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
         lenient().when(rLock.isHeldByCurrentThread()).thenReturn(true);
         lenient().doNothing().when(rLock).unlock();
+        // 通用 mock：让 transactionTemplate 真正执行回调（定时任务逐条独立事务改造）
+        mockTransactionTemplate(transactionTemplate);
     }
 
     @Nested
@@ -129,53 +139,55 @@ class ScheduledTaskServiceTest extends BaseTest {
     class CheckExpiredReservationsTests {
 
         @Test
-        @DisplayName("checkExpiredReservations - 有过期预约应标记VIOLATED并扣分")
+        @DisplayName("checkExpiredReservations - 有过期预约应标记VIOLATED并扣分递增违约")
         void checkExpiredReservations_withExpired_shouldMarkViolatedAndDeductCredit() {
             SeatReservation expired = SeatReservation.builder()
                     .id(100L).userId(1L).seatId(101L)
                     .status(Constants.ReservationStatus.PENDING)
                     .deleted(0).build();
-            User testUser = new User();
-            testUser.setId(1L);
-            testUser.setViolationCount(0);
 
             when(seatReservationMapper.selectList(any(LambdaQueryWrapper.class)))
                     .thenReturn(List.of(expired));
-            when(userMapper.selectById(1L)).thenReturn(testUser);
             doNothing().when(creditService).deductCredit(any(), anyInt(), anyString(), anyString(), any(), anyString());
+            when(userMapper.incrementViolationCount(anyLong(), anyInt(), any(LocalDateTime.class))).thenReturn(1);
 
             scheduledTaskService.checkExpiredReservations();
 
             assertEquals(Constants.ReservationStatus.VIOLATED, expired.getStatus());
             verify(creditService).deductCredit(eq(1L), eq(2), eq("NO_SHOW"), anyString(), eq(100L), eq("SEAT_RESERVATION"));
-            verify(userMapper).updateById(any(User.class));
+            verify(userMapper).incrementViolationCount(eq(1L), eq(Constants.SeatLimit.VIOLATION_THRESHOLD), any(LocalDateTime.class));
+            verify(seatReservationMapper).updateById(any(SeatReservation.class));
         }
 
         @Test
-        @DisplayName("checkExpiredReservations - 多次违约达到阈值应封禁72小时")
+        @DisplayName("checkExpiredReservations - 递增违约时传入72小时后的封禁截止时间")
         void checkExpiredReservations_violationThreshold_shouldBanUser() {
+            // 阈值判定与封禁由 incrementViolationCount 的 SQL 完成，服务层负责传入 72h 后的 banUntil。
             SeatReservation expired = SeatReservation.builder()
                     .id(100L).userId(1L).seatId(101L)
                     .status(Constants.ReservationStatus.PENDING)
                     .deleted(0).build();
-            User testUser = new User();
-            testUser.setId(1L);
-            testUser.setViolationCount(Constants.SeatLimit.VIOLATION_THRESHOLD - 1);
 
             when(seatReservationMapper.selectList(any(LambdaQueryWrapper.class)))
                     .thenReturn(List.of(expired));
-            when(userMapper.selectById(1L)).thenReturn(testUser);
+            doNothing().when(creditService).deductCredit(any(), anyInt(), anyString(), anyString(), any(), anyString());
+            when(userMapper.incrementViolationCount(anyLong(), anyInt(), any(LocalDateTime.class))).thenReturn(1);
 
+            LocalDateTime before = LocalDateTime.now().plusHours(71);
             scheduledTaskService.checkExpiredReservations();
+            LocalDateTime after = LocalDateTime.now().plusHours(73);
 
-            assertEquals(Constants.SeatLimit.VIOLATION_THRESHOLD, testUser.getViolationCount().intValue());
-            assertNotNull(testUser.getBanUntil());
-            verify(userMapper).updateById(any(User.class));
+            verify(userMapper).incrementViolationCount(
+                    eq(1L),
+                    eq(Constants.SeatLimit.VIOLATION_THRESHOLD),
+                    argThat(ban -> ban != null && ban.isAfter(before) && ban.isBefore(after)));
         }
 
         @Test
-        @DisplayName("checkExpiredReservations - 扣分失败不应影响主流程")
+        @DisplayName("checkExpiredReservations - 扣分失败时该条回滚不标记VIOLATED，主流程不崩溃")
         void checkExpiredReservations_creditDeductionFails_shouldNotAffectMainFlow() {
+            // FIXED 行为校验：扣分与状态更新在同一独立事务中，扣分失败整条回滚，
+            // 预约保持 PENDING（下次定时任务重试），不写 updateById；方法不抛异常。
             SeatReservation expired = SeatReservation.builder()
                     .id(100L).userId(1L).seatId(101L)
                     .status(Constants.ReservationStatus.PENDING)
@@ -187,24 +199,38 @@ class ScheduledTaskServiceTest extends BaseTest {
                     .when(creditService).deductCredit(any(), anyInt(), anyString(), anyString(), any(), anyString());
 
             assertDoesNotThrow(() -> scheduledTaskService.checkExpiredReservations());
-            // 预约状态仍应被标记为违约（主流程不受影响）
-            assertEquals(Constants.ReservationStatus.VIOLATED, expired.getStatus());
+            // 该条事务回滚：状态保持 PENDING，未写库
+            assertEquals(Constants.ReservationStatus.PENDING, expired.getStatus());
+            verify(seatReservationMapper, never()).updateById(any());
         }
 
         @Test
-        @DisplayName("checkExpiredReservations - 用户不存在时不更新违约次数")
-        void checkExpiredReservations_userNotFound_shouldSkipViolationCount() {
-            SeatReservation expired = SeatReservation.builder()
+        @DisplayName("checkExpiredReservations - 单条失败不影响其他预约处理（逐条独立事务）")
+        void checkExpiredReservations_oneFails_shouldProcessOthers() {
+            // FIXED 行为校验：原实现整批同一事务，某条扣分失败会标记整批 rollback-only 导致全部回滚。
+            // 改造后逐条独立事务：第一条失败仅跳过该条，第二条仍正常处理。
+            SeatReservation expired1 = SeatReservation.builder()
                     .id(100L).userId(1L).seatId(101L)
+                    .status(Constants.ReservationStatus.PENDING)
+                    .deleted(0).build();
+            SeatReservation expired2 = SeatReservation.builder()
+                    .id(200L).userId(2L).seatId(201L)
                     .status(Constants.ReservationStatus.PENDING)
                     .deleted(0).build();
 
             when(seatReservationMapper.selectList(any(LambdaQueryWrapper.class)))
-                    .thenReturn(List.of(expired));
-            when(userMapper.selectById(1L)).thenReturn(null);
+                    .thenReturn(List.of(expired1, expired2));
+            // 第一次扣分抛异常（expired1），第二次正常（expired2）
+            doThrow(new RuntimeException("Credit service down"))
+                    .doNothing()
+                    .when(creditService).deductCredit(any(), anyInt(), anyString(), anyString(), any(), anyString());
 
             assertDoesNotThrow(() -> scheduledTaskService.checkExpiredReservations());
-            verify(userMapper, never()).updateById(any());
+
+            // 第一条回滚保持 PENDING，第二条正常标记 VIOLATED
+            assertEquals(Constants.ReservationStatus.PENDING, expired1.getStatus());
+            assertEquals(Constants.ReservationStatus.VIOLATED, expired2.getStatus());
+            verify(seatReservationMapper, times(1)).updateById(any(SeatReservation.class));
         }
     }
 

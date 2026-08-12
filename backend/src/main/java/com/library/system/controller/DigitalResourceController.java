@@ -69,7 +69,7 @@ public class DigitalResourceController extends BaseController {
 
     @Operation(summary = "搜索数字资源")
     @GetMapping("/search")
-    public ApiResponse<java.util.List<DigitalResource>> search(@RequestParam String keyword) {
+    public ApiResponse<java.util.List<DigitalResource>> search(@RequestParam(required = false, defaultValue = "") String keyword) {
         return ApiResponse.success(digitalResourceService.search(keyword));
     }
 }

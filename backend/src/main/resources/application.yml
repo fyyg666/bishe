@@ -81,9 +81,10 @@ mybatis-plus:
       logic-not-delete-value: 0
 
 # JWT配置
-# 生产环境必须通过JWT_SECRET环境变量设置强密钥（至少32字符）
+# 安全要求：默认profile不提供任何回退密钥，必须通过JWT_SECRET环境变量显式配置，
+# 否则应用启动时会因 JwtUtils.validateConfiguration() 校验失败而中止。
 jwt:
-  secret: ${JWT_SECRET:library-dev-jwt-secret-key-2026-min-32-chars}
+  secret: ${JWT_SECRET}
   access-token-expiration: 7200000
   refresh-token-expiration: 604800000
   key-rotation-days: 90
@@ -224,6 +225,10 @@ spring:
       host: localhost
       port: 6379
       password: ${REDIS_PASSWORD:}
+
+  jwt:
+    # 仅开发环境使用固定密钥，便于本地联调；切勿用于任何对外可达的环境
+    secret: dev-only-jwt-secret-key-not-for-production-use-32chars
 
 logging:
   level:

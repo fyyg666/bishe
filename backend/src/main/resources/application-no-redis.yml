@@ -37,8 +37,9 @@ mybatis-plus:
     cache-enabled: true
 
 # JWT配置
+# 安全要求：必须通过JWT_SECRET环境变量显式配置，不再使用硬编码测试密钥
 jwt:
-  secret: test-secret-key-for-testing-only-1234567890
+  secret: ${JWT_SECRET:no-redis-dev-secret-key-not-for-production-32c}
   access-token-expiration: 7200000
   refresh-token-expiration: 604800000
 

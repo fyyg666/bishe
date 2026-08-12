@@ -107,7 +107,9 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse returnBook(Long userId, Long borrowId) {
-        String lockKey = "borrow:return:" + borrowId;
+        // FIXED: 归还与续借操作同一借阅记录时必须使用相同的锁键，否则两者并发执行会绕过互斥，
+        // 导致状态被后写者覆盖（例如续借把已归还状态改回 BORROWING，进而可触发重复归还）。
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
@@ -159,7 +161,8 @@ public class BorrowServiceImpl implements BorrowService {
 
     @Override
     public BorrowResponse renewBook(Long userId, Long borrowId, Integer days) {
-        String lockKey = "borrow:renew:" + borrowId;
+        // FIXED: 与 returnBook 使用相同锁键，确保对同一借阅记录的归还/续借互斥。
+        String lockKey = "borrow:record:" + borrowId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {

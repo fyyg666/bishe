@@ -48,6 +48,14 @@ public interface AuthService {
     void logout(String token);
 
     /**
+     * 吊销 Refresh Token（加入黑名单）。
+     * 登出时应一并调用，确保被盗的 Refresh Token 无法继续换取新 Token。
+     *
+     * @param refreshToken 刷新令牌
+     */
+    void revokeRefreshToken(String refreshToken);
+
+    /**
      * 获取当前用户信息
      *
      * @param userId 用户ID

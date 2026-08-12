@@ -23,6 +23,7 @@ import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.io.InputStream;
@@ -49,6 +50,7 @@ public class BookServiceImpl extends ServiceImpl<BookMapper, Book> implements Bo
     private final BookMapper bookMapper;
     private final BookCategoryMapper bookCategoryMapper;
     private final BloomFilterConfig bloomFilterConfig;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
     public PageResult<BookResponse> listBooks(Long current, Long size, String keyword, Long categoryId, String author) {
@@ -250,8 +252,12 @@ public class BookServiceImpl extends ServiceImpl<BookMapper, Book> implements Bo
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public ImportResultDTO importBooks(InputStream inputStream) {
+        // FIXED: 移除方法级 @Transactional(rollbackFor=Exception.class)。原实现把整批导入放进
+        // 同一个事务，一旦某行 flushBatchInsert 内的 saveBatch 抛出 DataAccessException，即使外层
+        // catch 吞掉异常继续处理，事务也已被标记 rollback-only，方法返回时抛 UnexpectedRollbackException，
+        // 导致之前已“成功”插入的批次全部回滚，而 result.successCount 仍报告成功 → 静默数据丢失。
+        // 改为：每批使用 transactionTemplate 独立提交，单批失败仅丢失该批，成功批次不受影响。
         List<BookImportDTO> dataList = com.alibaba.excel.EasyExcel.read(inputStream)
                 .head(BookImportDTO.class)
                 .sheet()
@@ -313,11 +319,10 @@ public class BookServiceImpl extends ServiceImpl<BookMapper, Book> implements Bo
                 }
 
                 batchBooks.add(book);
-                result.setSuccessCount(result.getSuccessCount() + 1);
 
                 // 每100条批量插入
                 if (batchBooks.size() >= 100) {
-                    flushBatchInsert(batchBooks);
+                    flushBatchInsert(batchBooks, result);
                 }
             } catch (DataAccessException e) {
                 log.error("导入第{}行失败", rowNum, e);
@@ -331,20 +336,33 @@ public class BookServiceImpl extends ServiceImpl<BookMapper, Book> implements Bo
         }
         // 插入剩余记录
         if (!batchBooks.isEmpty()) {
-            flushBatchInsert(batchBooks);
+            flushBatchInsert(batchBooks, result);
         }
         return result;
     }
 
     /**
      * 批量插入图书并更新布隆过滤器
+     * <p>
+     * FIXED: 每批在独立事务中提交（transactionTemplate），单批失败仅回滚该批，不影响已提交的批次。
+     * 失败时按批次大小调整 successCount/failCount（成功计数移到此处，避免“加入批次即记成功”导致
+     * 回滚后仍报告成功）。finally 中清空列表，防止失败行残留到下一批被重复插入。
      */
-    private void flushBatchInsert(List<Book> books) {
-        saveBatch(books);
-        for (Book book : books) {
-            bloomFilterConfig.addBook(String.valueOf(book.getId()));
+    private void flushBatchInsert(List<Book> books, ImportResultDTO result) {
+        int batchSize = books.size();
+        try {
+            transactionTemplate.executeWithoutResult(status -> saveBatch(books));
+            for (Book book : books) {
+                bloomFilterConfig.addBook(String.valueOf(book.getId()));
+            }
+            result.setSuccessCount(result.getSuccessCount() + batchSize);
+        } catch (Exception e) {
+            log.error("批量插入{}条图书失败，整批回滚", batchSize, e);
+            result.setFailCount(result.getFailCount() + batchSize);
+            result.getErrors().add("批量插入失败，已跳过" + batchSize + "条记录");
+        } finally {
+            books.clear();
         }
-        books.clear();
     }
 
     /**

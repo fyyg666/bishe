@@ -2,14 +2,18 @@ package com.library.system.service;
 
 import com.library.system.base.BaseTest;
 import com.library.system.config.BloomFilterConfig;
+import com.library.system.dto.BookImportDTO;
 import com.library.system.dto.BookRequest;
 import com.library.system.dto.BookResponse;
+import com.library.system.dto.ImportResultDTO;
 import com.library.system.dto.PageResult;
 import com.library.system.entity.Book;
 import com.library.system.exception.BusinessException;
 import com.library.system.exception.ResourceNotFoundException;
+import com.library.system.mapper.BookCategoryMapper;
 import com.library.system.mapper.BookMapper;
 import com.library.system.service.impl.BookServiceImpl;
+import com.alibaba.excel.EasyExcel;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -17,9 +21,14 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -35,15 +44,23 @@ class BookServiceTest extends BaseTest {
     @Mock
     private BloomFilterConfig bloomFilterConfig;
 
+    @Mock
+    private BookCategoryMapper bookCategoryMapper;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
+
     @InjectMocks
     private BookServiceImpl bookService;
 
     private Book testBook;
     private BookRequest bookRequest;
-    
+
     @BeforeEach
     void mockBloomFilterGlobal() {
         lenient().when(bloomFilterConfig.mightContainBook(anyString())).thenReturn(true);
+        // 通用 mock：让 transactionTemplate 真正执行回调（importBooks 批量插入改造）
+        mockTransactionTemplate(transactionTemplate);
     }
 
     @BeforeEach
@@ -283,6 +300,66 @@ class BookServiceTest extends BaseTest {
             assertThrows(ResourceNotFoundException.class,
                     () -> bookService.getBookById(999L));
             verify(bookMapper, never()).selectById(any());
+        }
+    }
+
+    @Nested
+    @DisplayName("Excel 导入用例")
+    class ImportTests {
+
+        /**
+         * 构造一个内存中的 BookServiceImpl spy，便于在 saveBatch 上模拟成功/失败，
+         * 同时用真实 EasyExcel 往返以覆盖 importBooks 的解析与计数逻辑。
+         */
+        private BookServiceImpl newBookServiceSpy() {
+            return spy(new BookServiceImpl(bookMapper, bookCategoryMapper, bloomFilterConfig, transactionTemplate));
+        }
+
+        private InputStream buildExcel(BookImportDTO... dtos) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            EasyExcel.write(bos, BookImportDTO.class).sheet().doWrite(java.util.Arrays.asList(dtos));
+            return new ByteArrayInputStream(bos.toByteArray());
+        }
+
+        @Test
+        @DisplayName("导入图书 - 批量插入成功时正确统计成功数")
+        void importBooks_success_shouldCountSuccess() {
+            BookServiceImpl spy = newBookServiceSpy();
+            when(bookCategoryMapper.selectList(any())).thenReturn(Collections.emptyList());
+            when(bookMapper.selectByIsbn(any())).thenReturn(null);
+            doReturn(true).when(spy).saveBatch(anyList());
+
+            ImportResultDTO result = spy.importBooks(buildExcel(
+                    BookImportDTO.builder().title("书1").isbn("111").build(),
+                    BookImportDTO.builder().title("书2").isbn("222").build()
+            ));
+
+            assertEquals(2, result.getTotalCount());
+            assertEquals(2, result.getSuccessCount());
+            assertEquals(0, result.getFailCount());
+            verify(spy, times(1)).saveBatch(anyList());
+        }
+
+        @Test
+        @DisplayName("导入图书 - 批量插入失败时成功数为0且整批计入失败（不静默丢失）")
+        void importBooks_batchFails_shouldNotCountAsSuccess() {
+            // FIXED 行为校验：原实现加入批次即记 successCount++，saveBatch 失败后事务回滚，
+            // 但 successCount 仍报告成功 → 静默数据丢失。修复后 successCount 仅在 flush 成功后累加，
+            // 失败批次计入 failCount，避免误导用户。
+            BookServiceImpl spy = newBookServiceSpy();
+            when(bookCategoryMapper.selectList(any())).thenReturn(Collections.emptyList());
+            when(bookMapper.selectByIsbn(any())).thenReturn(null);
+            doThrow(new RuntimeException("duplicate key"))
+                    .when(spy).saveBatch(anyList());
+
+            ImportResultDTO result = spy.importBooks(buildExcel(
+                    BookImportDTO.builder().title("书1").isbn("111").build(),
+                    BookImportDTO.builder().title("书2").isbn("222").build()
+            ));
+
+            assertEquals(2, result.getTotalCount());
+            assertEquals(0, result.getSuccessCount());
+            assertEquals(2, result.getFailCount());
         }
     }
 }

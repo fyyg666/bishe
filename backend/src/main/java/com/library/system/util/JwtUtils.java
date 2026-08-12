@@ -52,11 +52,25 @@ public class JwtUtils {
                     "JWT secret must be configured via 'jwt.secret' property or JWT_SECRET environment variable. " +
                     "Please set a strong secret key (at least 32 characters) for production use.");
         }
+        // 防御性校验：拒绝历史代码中曾作为默认值的公开已知密钥，避免误用导致令牌可被伪造
+        if (INSECURE_DEFAULT_SECRETS.contains(secret)) {
+            throw new IllegalStateException(
+                    "JWT secret is set to a publicly-known default value. This allows token forgery and " +
+                    "complete authentication bypass. Configure a strong, unique JWT_SECRET environment variable.");
+        }
         byte[] keyBytes = secret.getBytes(StandardCharsets.UTF_8);
         if (keyBytes.length < 32) {
             log.warn("JWT secret key is only {} bytes. Recommended: at least 32 bytes (256 bits) for HMAC-SHA256.", keyBytes.length);
         }
     }
+
+    /**
+     * 历史代码中曾硬编码的公开默认密钥，启动时拒绝使用以防令牌伪造
+     */
+    private static final java.util.Set<String> INSECURE_DEFAULT_SECRETS = java.util.Set.of(
+            "library-dev-jwt-secret-key-2026-min-32-chars",
+            "test-secret-key-for-testing-only-1234567890"
+    );
 
     /**
      * 获取签名密钥

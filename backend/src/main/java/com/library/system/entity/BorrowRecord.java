@@ -80,6 +80,7 @@ public class BorrowRecord implements Serializable {
     private BigDecimal fineAmount;
 
     /** 版本号（乐观锁，用于并发控制） */
+    @Version
     private Integer version;
 
     /** 备注 */

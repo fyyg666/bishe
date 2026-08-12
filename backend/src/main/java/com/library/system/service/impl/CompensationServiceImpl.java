@@ -24,6 +24,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.security.SecureRandom;
@@ -55,6 +56,7 @@ public class CompensationServiceImpl implements CompensationService {
     private final BorrowRecordMapper borrowRecordMapper;
     private final BookMapper bookMapper;
     private final DistributedLockTemplate lockTemplate;
+    private final TransactionTemplate transactionTemplate;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
@@ -131,75 +133,91 @@ public class CompensationServiceImpl implements CompensationService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public CompensationResponse processCashPayment(Long id, Long operatorId, String remark) {
+        // FIXED: 原方法标注 @Transactional 且锁在 executeWithLock 的 finally 中释放，
+        // 但事务提交发生在方法返回之后（Spring 事务切面），导致“锁释放先于事务提交”的时间窗口。
+        // 并发的第二个请求在此窗口内拿到锁、读取到未提交的 PENDING 状态，通过校验后再次扣款，
+        // 造成同一赔偿单被重复处理（双重扣分/双重赔付）。改为：移除方法级 @Transactional，在锁内用
+        // transactionTemplate.execute 显式提交事务，确保状态置为 PAID 落库后锁才释放。
         return lockTemplate.executeWithLock("compensation:process:" + id, () -> {
             Compensation compensation = getValidCompensation(id);
-            compensation.setStatus(CompensationStatus.PAID.name());
-            compensation.setPaymentMethod("CASH");
-            compensation.setReviewerId(operatorId);
-            compensation.setReviewTime(LocalDateTime.now());
-            compensation.setRemark(remark);
-            compensationMapper.updateById(compensation);
-            log.info("现金赔偿处理完成: orderNo={}, operatorId={}", compensation.getOrderNo(), operatorId);
-            return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+            return transactionTemplate.execute(status -> {
+                compensation.setStatus(CompensationStatus.PAID.name());
+                compensation.setPaymentMethod("CASH");
+                compensation.setReviewerId(operatorId);
+                compensation.setReviewTime(LocalDateTime.now());
+                compensation.setRemark(remark);
+                compensationMapper.updateById(compensation);
+                log.info("现金赔偿处理完成: orderNo={}, operatorId={}", compensation.getOrderNo(), operatorId);
+                return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+            });
         });
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public CompensationResponse processCreditPayment(Long id, Long operatorId, Integer creditAmount, String remark) {
+        // FIXED: 同 processCashPayment——锁内显式提交事务，避免锁释放先于事务提交导致的重复扣分。
+        // 此处尤其严重：creditService.deductCredit 会真实扣减用户积分，并发重复触发会造成积分双扣。
         return lockTemplate.executeWithLock("compensation:process:" + id, () -> {
             Compensation compensation = getValidCompensation(id);
+            return transactionTemplate.execute(status -> {
+                creditService.deductCredit(compensation.getUserId(), creditAmount, compensation.getCompType(),
+                        "图书赔偿扣除积分", compensation.getId(), "COMPENSATION");
 
-            creditService.deductCredit(compensation.getUserId(), creditAmount, compensation.getCompType(),
-                    "图书赔偿扣除积分", compensation.getId(), "COMPENSATION");
-
-            compensation.setStatus(CompensationStatus.PAID.name());
-            compensation.setPaymentMethod("CREDIT");
-            compensation.setCreditDeducted(creditAmount);
-            compensation.setReviewerId(operatorId);
-            compensation.setReviewTime(LocalDateTime.now());
-            compensation.setRemark(remark);
-            compensationMapper.updateById(compensation);
-            log.info("积分赔偿处理完成: orderNo={}, creditAmount={}", compensation.getOrderNo(), creditAmount);
-            return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+                compensation.setStatus(CompensationStatus.PAID.name());
+                compensation.setPaymentMethod("CREDIT");
+                compensation.setCreditDeducted(creditAmount);
+                compensation.setReviewerId(operatorId);
+                compensation.setReviewTime(LocalDateTime.now());
+                compensation.setRemark(remark);
+                compensationMapper.updateById(compensation);
+                log.info("积分赔偿处理完成: orderNo={}, creditAmount={}", compensation.getOrderNo(), creditAmount);
+                return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+            });
         });
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public CompensationResponse processVolunteerPayment(Long id, Long operatorId, BigDecimal hours, String remark) {
+        // FIXED: 同 processCashPayment——锁内显式提交事务，避免锁释放先于事务提交导致的重复处理。
         return lockTemplate.executeWithLock("compensation:process:" + id, () -> {
             Compensation compensation = getValidCompensation(id);
-            compensation.setStatus(CompensationStatus.PAID.name());
-            compensation.setPaymentMethod("VOLUNTEER");
-            compensation.setVolunteerHours(hours);
-            compensation.setReviewerId(operatorId);
-            compensation.setReviewTime(LocalDateTime.now());
-            compensation.setRemark(remark);
-            compensationMapper.updateById(compensation);
-            log.info("志愿服务抵扣赔偿完成: orderNo={}, hours={}", compensation.getOrderNo(), hours);
-            return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+            return transactionTemplate.execute(status -> {
+                compensation.setStatus(CompensationStatus.PAID.name());
+                compensation.setPaymentMethod("VOLUNTEER");
+                compensation.setVolunteerHours(hours);
+                compensation.setReviewerId(operatorId);
+                compensation.setReviewTime(LocalDateTime.now());
+                compensation.setRemark(remark);
+                compensationMapper.updateById(compensation);
+                log.info("志愿服务抵扣赔偿完成: orderNo={}, hours={}", compensation.getOrderNo(), hours);
+                return convertToResponse(compensation, buildUserNameMap(List.of(compensation)));
+            });
         });
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public void cancelCompensation(Long id, Long operatorId, String reason) {
-        Compensation compensation = compensationMapper.selectById(id);
-        if (compensation == null || compensation.getDeleted() == 1) {
-            throw new ResourceNotFoundException(ErrorCode.COMPENSATION_NOT_FOUND, "赔偿记录不存在");
-        }
-        if (!CompensationStatus.PENDING.name().equals(compensation.getStatus())) {
-            throw new BusinessException(ErrorCode.COMPENSATION_STATUS_ERROR, "只能取消待处理的赔偿订单");
-        }
-        compensation.setStatus(CompensationStatus.CANCELLED.name());
-        compensation.setReviewerId(operatorId);
-        compensation.setReviewTime(LocalDateTime.now());
-        compensation.setRemark(reason);
-        compensationMapper.updateById(compensation);
-        log.info("赔偿订单已取消: orderNo={}", compensation.getOrderNo());
+        // FIXED: 与 process*Payment 使用同一锁键，避免取消与赔付并发时状态互相覆盖
+        // （赔付已扣分并提交 PAID，取消却读到旧的 PENDING 覆盖为 CANCELLED → 用户被扣分但记录显示已取消）。
+        // 同时在锁内显式提交事务，保证状态落库后锁才释放。
+        lockTemplate.executeWithLock("compensation:process:" + id, () -> {
+            transactionTemplate.executeWithoutResult(status -> {
+                Compensation compensation = compensationMapper.selectById(id);
+                if (compensation == null || compensation.getDeleted() == 1) {
+                    throw new ResourceNotFoundException(ErrorCode.COMPENSATION_NOT_FOUND, "赔偿记录不存在");
+                }
+                if (!CompensationStatus.PENDING.name().equals(compensation.getStatus())) {
+                    throw new BusinessException(ErrorCode.COMPENSATION_STATUS_ERROR, "只能取消待处理的赔偿订单");
+                }
+                compensation.setStatus(CompensationStatus.CANCELLED.name());
+                compensation.setReviewerId(operatorId);
+                compensation.setReviewTime(LocalDateTime.now());
+                compensation.setRemark(reason);
+                compensationMapper.updateById(compensation);
+                log.info("赔偿订单已取消: orderNo={}", compensation.getOrderNo());
+            });
+        });
     }
 
     /**

@@ -89,6 +89,8 @@ public class DigitalResourceServiceImpl implements DigitalResourceService {
 
     @Override
     public List<DigitalResource> search(String keyword) {
+        // FIXED: 原 search 在 keyword 为空字符串时不会添加任何 LIKE 过滤条件，
+        // 导致 SELECT 整张表。大表下会把全部行加载进内存触发 OOM。此处强制加 LIMIT 兜底。
         LambdaQueryWrapper<DigitalResource> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(DigitalResource::getDeleted, 0);
         wrapper.eq(DigitalResource::getStatus, 0);
@@ -99,6 +101,7 @@ public class DigitalResourceServiceImpl implements DigitalResourceService {
                     .or().like(DigitalResource::getIsbn, keyword));
         }
         wrapper.orderByDesc(DigitalResource::getBorrowCount);
+        wrapper.last("LIMIT 100");
         return digitalResourceMapper.selectList(wrapper);
     }
 }

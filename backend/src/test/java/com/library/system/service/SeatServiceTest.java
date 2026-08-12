@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -66,6 +67,9 @@ class SeatServiceTest extends BaseTest {
     @Mock
     private SeatReservationService seatReservationService;
 
+    @Mock
+    private TransactionTemplate transactionTemplate;
+
     @InjectMocks
     private SeatServiceImpl seatService;
 
@@ -104,12 +108,21 @@ class SeatServiceTest extends BaseTest {
         reserveRequest.setStartTime(LocalTime.of(9, 0));
         reserveRequest.setEndTime(LocalTime.of(11, 0));
 
-        // 通用 mock：让 lockTemplate 实际执行 supplier
+        // 通用 mock：让 lockTemplate 实际执行 supplier（有返回值的重载）
         lenient().when(lockTemplate.executeWithLock(anyString(), any(Supplier.class)))
                 .thenAnswer(invocation -> {
                     Supplier<?> supplier = invocation.getArgument(1);
                     return supplier.get();
                 });
+        // 通用 mock：让 lockTemplate 实际执行 runnable（无返回值的重载，cancelReservation 使用）
+        lenient().doAnswer(invocation -> {
+            Runnable runnable = invocation.getArgument(1);
+            runnable.run();
+            return null;
+        }).when(lockTemplate).executeWithLock(anyString(), any(Runnable.class));
+        // 通用 mock：让 transactionTemplate 真正执行回调（reserveSeat/cancelReservation/checkIn
+        // 改为锁内显式提交事务后，写库逻辑被 transactionTemplate.execute 包裹）
+        mockTransactionTemplate(transactionTemplate);
     }
 
     @Nested
@@ -206,9 +219,13 @@ class SeatServiceTest extends BaseTest {
             when(seatReservationMapper.countConflictingReservations(
                     anyString(), any(LocalDate.class), any(LocalTime.class), any(LocalTime.class)))
                     .thenReturn(0);
-            when(seatReservationMapper.selectByUserAndDate(anyLong(), any(LocalDate.class)))
-                    .thenReturn(Collections.emptyList());
             when(seatReservationMapper.insert(any(SeatReservation.class))).thenReturn(1);
+            // createReservation 会按 seatNumber 查 Seat 以获取 roomId/seatId，需 mock 返回有效座位
+            Seat seat = new Seat();
+            seat.setId(1L);
+            seat.setSeatNumber("A01");
+            seat.setRoomId(1L);
+            when(seatMapper.selectOne(any())).thenReturn(seat);
 
             SeatReservationResponse response = seatService.reserveSeat(1L, reserveRequest);
 
@@ -272,6 +289,23 @@ class SeatServiceTest extends BaseTest {
 
             assertThrows(ForbiddenException.class,
                     () -> seatService.checkIn(2L, 100L));
+        }
+
+        @Test
+        @DisplayName("签到 - 超过签到窗口抛异常且不改变预约状态（不写 VIOLATED）")
+        void checkIn_lateArrival_shouldThrowAndNotMutate() {
+            // FIXED 行为校验：原实现在超过签到窗口时先 set VIOLATED + updateById 再抛异常，
+            // 但方法带 @Transactional 会回滚掉这些写库。修复后应直接抛异常、不写库，
+            // 由定时任务统一处理违约。此处断言：抛异常、状态保持 PENDING、无 updateById 调用。
+            testReservation.setStartTime(LocalTime.now().minusMinutes(60));
+            when(seatReservationMapper.selectById(100L)).thenReturn(testReservation);
+
+            assertThrows(BusinessException.class,
+                    () -> seatService.checkIn(1L, 100L));
+
+            assertEquals("PENDING", testReservation.getStatus());
+            verify(seatReservationMapper, never()).updateById(any(SeatReservation.class));
+            verify(creditService, never()).processCheckInCredit(anyLong(), anyLong());
         }
 
         @Test

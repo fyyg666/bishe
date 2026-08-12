@@ -7,7 +7,6 @@ import com.library.system.service.MarcRecordService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -43,8 +42,13 @@ public class MarcImportServiceImpl implements MarcImportService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public List<MarcRecordResponse> importRecords(InputStream inputStream) throws Exception {
+        // FIXED: 不在此处开启外层事务。原实现标注了 @Transactional(rollbackFor=Exception.class)，
+        // 而 createRecord 自身也是 @Transactional(REQUIRED)，会加入外层事务。一旦某条记录抛出
+        // DataAccessException（如唯一键冲突、字段超长），即使此处 catch 吞掉异常，外层事务仍被
+        // 标记为 rollback-only，最终在提交时抛出 UnexpectedRollbackException，导致已成功解析的
+        // 记录全部回滚，用户看到 HTTP 500 却无法定位失败记录。移除外层事务后，每条记录由
+        // createRecord 独立提交，单条失败不影响其他记录，catch 才能真正隔离错误。
         List<byte[]> rawRecords = readRawRecords(inputStream);
         List<MarcRecordResponse> result = new ArrayList<>();
         for (int i = 0; i < rawRecords.size(); i++) {

@@ -1,6 +1,7 @@
 package com.library.system.service;
 
 import com.library.system.base.BaseTest;
+import com.library.system.common.Constants;
 import com.library.system.dto.LoginRequest;
 import com.library.system.dto.RegisterRequest;
 import com.library.system.dto.LoginResponse;
@@ -266,6 +267,8 @@ class AuthServiceTest extends BaseTest {
             lenient().when(jwtUtils.getUsernameFromToken("valid-refresh")).thenReturn("testuser");
             lenient().when(jwtUtils.getRoleFromToken("valid-refresh")).thenReturn("READER");
             when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            // FIXED: 校验 Token 类型必须为 REFRESH（防止 Access Token 被当作 Refresh Token 使用）
+            when(jwtUtils.getTokenType("valid-refresh")).thenReturn(Constants.Token.TOKEN_TYPE_REFRESH);
             when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(1L);
             when(jwtUtils.generateAccessToken(1L, "testuser", "READER")).thenReturn("new-access-token");
             when(jwtUtils.generateRefreshToken(1L, "testuser")).thenReturn("new-refresh-token");
@@ -291,11 +294,43 @@ class AuthServiceTest extends BaseTest {
         @DisplayName("refreshToken - 用户不存在抛异常")
         void refreshToken_userNotFound_shouldThrow() {
             when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("valid-refresh")).thenReturn(Constants.Token.TOKEN_TYPE_REFRESH);
             when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(999L);
             when(userMapper.selectById(999L)).thenReturn(null);
 
             assertThrows(BusinessException.class,
                     () -> authService.refreshToken("valid-refresh"));
+        }
+
+        @Test
+        @DisplayName("refreshToken - 已吊销的 Refresh Token 应拒绝刷新（黑名单校验）")
+        void refreshToken_blacklisted_shouldThrow() {
+            // FIXED 行为校验：原实现只把旧 Token 加入黑名单却从不查询，被盗的 Refresh Token
+            // 在有效期内可一直换取新 Token。修复后应在校验黑名单时直接拒绝。
+            when(jwtUtils.validateToken("revoked-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("revoked-refresh")).thenReturn(Constants.Token.TOKEN_TYPE_REFRESH);
+            when(jwtUtils.getJtiFromToken("revoked-refresh")).thenReturn("jti-123");
+            when(tokenBlacklistService.isBlacklisted(Constants.Token.BLACKLIST_PREFIX + "jti-123"))
+                    .thenReturn(true);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("revoked-refresh"));
+            // 已吊销的 Token 不应轮换加入黑名单、也不应查询用户
+            verify(tokenBlacklistService, never()).addToBlacklist(anyString(), anyLong());
+            verify(userMapper, never()).selectById(anyLong());
+        }
+
+        @Test
+        @DisplayName("refreshToken - Access Token 不能当作 Refresh Token 使用（类型校验）")
+        void refreshToken_wrongType_shouldThrow() {
+            // FIXED 行为校验：/auth/refresh 在 PUBLIC_PATHS 中不做类型校验，
+            // 必须在此显式拒绝 ACCESS 类型的 Token，防止 Token 类型混淆绕过。
+            when(jwtUtils.validateToken("access-as-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("access-as-refresh")).thenReturn(Constants.Token.TOKEN_TYPE_ACCESS);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("access-as-refresh"));
+            verify(userMapper, never()).selectById(anyLong());
         }
     }
 

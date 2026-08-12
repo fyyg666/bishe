@@ -37,9 +37,11 @@ public interface SeatReservationMapper extends BaseMapper<SeatReservation> {
 
     /**
      * 批量查询多个座位当天的预约记录（PERF-002优化，避免N+1）
+     * 注意：必须 SELECT s.seat_number，否则 SeatReservation.seatNumber（@TableField(exist=false)）
+     * 在结果集中为 null，会导致 listSeats 把所有座位都误报为 AVAILABLE。
      */
     @Select("<script>" +
-            "SELECT sr.* FROM seat_reservation sr " +
+            "SELECT sr.*, s.seat_number FROM seat_reservation sr " +
             "INNER JOIN seat s ON sr.seat_id = s.id " +
             "WHERE s.seat_number IN " +
             "<foreach collection='seatNumbers' item='sn' open='(' separator=',' close=')'>" +

@@ -102,14 +102,19 @@ public class AuthController extends BaseController {
     @PostMapping("/logout")
     public ApiResponse<Void> logout(
             @Parameter(description = "HTTP请求（包含Authorization头）", required = true)
-            HttpServletRequest request) {
+            HttpServletRequest request,
+            @RequestBody(required = false) RefreshTokenRequest body) {
         String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (authHeader != null && authHeader.startsWith(Constants.Token.BEARER_PREFIX)) { 
+        if (authHeader != null && authHeader.startsWith(Constants.Token.BEARER_PREFIX)) {
             String accessToken = authHeader.substring(Constants.Token.BEARER_PREFIX.length()).trim();
             if (accessToken.isEmpty()) {
                 return ApiResponse.error(400, "无效的Token");
             }
             authService.logout(accessToken);
+            // FIXED: 一并吊销 Refresh Token，避免登出后被盗的 Refresh Token 仍可换取新 Token
+            if (body != null && body.getRefreshToken() != null && !body.getRefreshToken().isBlank()) {
+                authService.revokeRefreshToken(body.getRefreshToken());
+            }
             log.info("用户登出成功");
             return ApiResponse.success("登出成功", null);
         }

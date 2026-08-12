@@ -150,13 +150,31 @@ public class AuthServiceImpl implements AuthService {
     public LoginResponse refreshToken(String refreshToken) {
         // 验证refresh token
         if (!jwtUtils.validateToken(refreshToken)) {
-            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效"); 
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效");
+        }
+
+        // FIXED: 校验 Token 类型必须为 REFRESH，防止 Access Token 被当作 Refresh Token 使用
+        // （/auth/refresh 在 JwtFilter.PUBLIC_PATHS 中，过滤器不会做类型/黑名单校验）
+        String tokenType = jwtUtils.getTokenType(refreshToken);
+        if (!Constants.Token.TOKEN_TYPE_REFRESH.equals(tokenType)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Token类型错误，仅支持Refresh Token");
+        }
+
+        // FIXED: 校验 Refresh Token 是否已被加入黑名单。
+        // 原实现只把旧 Token 加入黑名单却从不查询，导致登出（仅吊销 Access Token）和
+        // Token 轮换形同虚设：被盗的 Refresh Token 在 7 天有效期内可一直换取新 Token。
+        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
+        if (oldJti != null) {
+            String blacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
+            if (tokenBlacklistService.isBlacklisted(blacklistKey)) {
+                log.warn("Refresh Token已被吊销，拒绝刷新: jti={}", oldJti);
+                throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已失效，请重新登录");
+            }
         }
 
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
         // 将旧Refresh Token加入黑名单（轮换）
-        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
         if (oldJti != null) {
             String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
             long remainingTtl = getTokenRemainingTtl(refreshToken);
@@ -204,6 +222,28 @@ public class AuthServiceImpl implements AuthService {
             tokenBlacklistService.addToBlacklist(blacklistKey, ttl);
         }
         log.info("用户登出，Token已加入黑名单: jti={}", jti);
+    }
+
+    @Override
+    public void revokeRefreshToken(String refreshToken) {
+        // FIXED: 登出时一并吊销 Refresh Token。原 logout 仅吊销 Access Token，
+        // 被盗的 Refresh Token 仍可在 7 天有效期内通过 /auth/refresh 换取新 Token。
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return;
+        }
+        if (!jwtUtils.validateToken(refreshToken)) {
+            return;
+        }
+        String jti = jwtUtils.getJtiFromToken(refreshToken);
+        if (jti == null) {
+            return;
+        }
+        String blacklistKey = Constants.Token.BLACKLIST_PREFIX + jti;
+        Long ttl = getTokenRemainingTtl(refreshToken);
+        if (ttl > 0) {
+            tokenBlacklistService.addToBlacklist(blacklistKey, ttl);
+            log.info("Refresh Token已加入黑名单: jti={}", jti);
+        }
     }
 
     @Override
