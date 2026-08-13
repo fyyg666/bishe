@@ -1,5 +1,6 @@
 package com.library.system.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.library.system.base.BaseTest;
 import com.library.system.common.Constants;
 import com.library.system.dto.BorrowRequest;
@@ -21,10 +22,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -73,6 +76,9 @@ class BorrowServiceTest extends BaseTest {
 
     @Mock
     private BorrowRuleService borrowRuleService;
+
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
 
     @InjectMocks
     private BorrowServiceImpl borrowService;
@@ -249,13 +255,15 @@ class BorrowServiceTest extends BaseTest {
             when(userMapper.selectById(1L)).thenReturn(testUser);
             when(userMapper.updateBorrowCount(anyLong(), anyInt(), anyInt())).thenReturn(1);
             when(bookMapper.updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(1);
-            doNothing().when(creditService).processReturnCredit(anyLong(), anyLong(), anyInt(), any(), any());
+            // returnBook 通过事件异步发放积分，单元测试中事件监听器未装配，使用 lenient 避免严格桩校验
+            lenient().doNothing().when(creditService).processReturnCredit(anyLong(), anyLong(), anyInt(), any(), any());
 
             BorrowResponse response = borrowService.returnBook(1L, 100L);
 
             assertNotNull(response);
             verify(borrowRecordMapper).updateById(any(BorrowRecord.class));
-            verify(bookMapper).updateAvailableCount(1L, 1, 0, 0);
+            // FIXED: 归还时 borrow_count 必须同步扣减（borrowDelta = -1），避免该计数只增不减
+            verify(bookMapper).updateAvailableCount(1L, 1, 0, -1);
         }
 
         @Test
@@ -268,12 +276,37 @@ class BorrowServiceTest extends BaseTest {
             when(userMapper.updateBorrowCount(anyLong(), anyInt(), anyInt())).thenReturn(1);
             when(bookMapper.updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(1);
             when(holidayUtil.countHolidayDaysBetween(any(), any())).thenReturn(0L);
-            doNothing().when(creditService).processReturnCredit(anyLong(), anyLong(), anyInt(), any(), any());
+
+            ArgumentCaptor<BorrowRecord> captor = ArgumentCaptor.forClass(BorrowRecord.class);
 
             BorrowResponse response = borrowService.returnBook(1L, 100L);
 
             assertNotNull(response);
-            verify(creditService).processReturnCredit(eq(1L), eq(100L), gt(0), any(), any());
+            verify(borrowRecordMapper).updateById(captor.capture());
+            BorrowRecord updated = captor.getValue();
+            assertEquals(Constants.BorrowStatus.RETURNED, updated.getStatus());
+            assertTrue(updated.getOverdueDays() > 0, "逾期归还应计算逾期天数");
+        }
+
+        @Test
+        @DisplayName("还书成功 - OVERDUE 状态的记录必须可以归还")
+        void returnBook_whenStatusOverdue_shouldSucceed() {
+            // 回归用例：定时任务会把超期记录从 BORROWING 翻转为 OVERDUE。
+            // 修复前 validateAndGetRecord 只接受 BORROWING，导致 OVERDUE 记录永远无法归还。
+            testRecord.setStatus(Constants.BorrowStatus.OVERDUE);
+            testRecord.setDueDate(LocalDateTime.now().minusDays(5));
+            when(borrowRecordMapper.selectBorrowWithJoinById(100L)).thenReturn(testRecord);
+            when(bookMapper.selectById(1L)).thenReturn(testBook);
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(userMapper.updateBorrowCount(anyLong(), anyInt(), anyInt())).thenReturn(1);
+            when(bookMapper.updateAvailableCount(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(1);
+
+            BorrowResponse response = borrowService.returnBook(1L, 100L);
+
+            assertNotNull(response);
+            assertEquals(Constants.BorrowStatus.RETURNED, response.getStatus());
+            // 归还应恢复库存并扣减 borrow_count
+            verify(bookMapper).updateAvailableCount(1L, 1, 0, -1);
         }
 
         @Test

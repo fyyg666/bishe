@@ -280,7 +280,10 @@ public class BorrowServiceImpl implements BorrowService {
     public boolean hasOverdueBooks(Long userId) {
         LambdaQueryWrapper<BorrowRecord> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(BorrowRecord::getUserId, userId);
-        wrapper.eq(BorrowRecord::getStatus, Constants.BorrowStatus.BORROWING);
+        // FIXED: 逾期检查必须同时覆盖 BORROWING(已超期但定时任务尚未翻转) 与 OVERDUE(已被定时任务标记) 两种状态。
+        // 原实现只查 BORROWING，导致被定时任务标记为 OVERDUE 的记录不再被识别，逾期读者仍可继续借阅。
+        wrapper.in(BorrowRecord::getStatus,
+                Constants.BorrowStatus.BORROWING, Constants.BorrowStatus.OVERDUE);
         wrapper.lt(BorrowRecord::getDueDate, LocalDateTime.now());
         wrapper.eq(BorrowRecord::getDeleted, 0);
 
@@ -439,7 +442,12 @@ public class BorrowServiceImpl implements BorrowService {
         if (!record.getUserId().equals(userId)) {
             throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此借阅记录");
         }
-        if (!Constants.BorrowStatus.BORROWING.equals(record.getStatus())) {
+        // FIXED: 允许归还 BORROWING 与 OVERDUE 两种状态。每日凌晨定时任务会把超期记录从 BORROWING
+        // 翻转为 OVERDUE，若此处只接受 BORROWING，则一旦图书被标记为 OVERDUE 将永远无法归还，
+        // 导致库存永不恢复、读者借阅数永不扣减，形成不可恢复的死循环。续借路径由 validateRecordNotOverdue
+        // 单独拦截逾期记录，因此放宽此校验不影响续借限制。
+        if (!Constants.BorrowStatus.BORROWING.equals(record.getStatus())
+                && !Constants.BorrowStatus.OVERDUE.equals(record.getStatus())) {
             throw new BusinessException(ErrorCode.BORROW_ALREADY_RETURNED, "该图书已归还或状态异常");
         }
         return record;
@@ -483,9 +491,12 @@ public class BorrowServiceImpl implements BorrowService {
     /**
      * 更新图书库存
      * FIXED: MEDIUM-FIX 检查updateAvailableCount返回值，防止库存不一致
+     * FIXED: 归还时同步扣减 book.borrow_count。原实现传入 borrowDelta=0 导致该计数只增不减，
+     * 使得曾被借出的图书 borrow_count 永远 > 0，进而触发 deleteBook 的“有活跃借阅记录”拦截，
+     * 并破坏 totalCount = stock + borrow_count 的库存不变量。
      */
     private void updateBookStock(Book book) {
-        int updated = bookMapper.updateAvailableCount(book.getId(), 1, book.getVersion(), 0);
+        int updated = bookMapper.updateAvailableCount(book.getId(), 1, book.getVersion(), -1);
         if (updated == 0) {
             throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "图书库存更新失败，请重试");
         }

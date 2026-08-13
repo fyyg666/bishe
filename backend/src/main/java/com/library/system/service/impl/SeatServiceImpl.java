@@ -26,6 +26,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -51,6 +52,7 @@ public class SeatServiceImpl implements SeatService {
     private final UserMapper userMapper;
     private final CreditService creditService;
     private final DistributedLockTemplate lockTemplate;
+    private final TransactionTemplate transactionTemplate;
     private final NotificationService notificationService;
     private final ReadingRoomMapper readingRoomMapper;
     private final SysConfigService sysConfigService;
@@ -116,15 +118,18 @@ public class SeatServiceImpl implements SeatService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeatReservationResponse reserveSeat(Long userId, SeatReservationRequest request) {
         // 座位号归一化：转大写（兼容 a05 → A05 等变体，但不处理横线因为数据库存储带横线的格式如 A-01）
         if (request.getSeatNumber() != null) {
             request.setSeatNumber(request.getSeatNumber().toUpperCase());
         }
         String lockKey = "seat:reserve:" + request.getSeatNumber() + ":" + request.getReservationDate();
-        
-        return lockTemplate.executeWithLock(lockKey, () -> {
+
+        // FIXED: 事务必须在分布式锁内部开启并在锁释放前提交。原实现将 @Transactional 置于方法级，
+        // 导致执行顺序为 [锁获取 -> 查冲突 -> 插入(未提交) -> 锁释放 -> 事务提交]，在锁释放与提交之间存在窗口，
+        // 并发的第二个请求拿到锁后查不到未提交的插入记录，从而对同一座位同一时间段重复预约（双重预约）。
+        // 改为用 TransactionTemplate 在锁内部显式控制事务边界，确保 [查冲突 -> 插入 -> 提交] 全部在持锁期间完成。
+        return lockTemplate.executeWithLock(lockKey, () -> transactionTemplate.execute(status -> {
             // 验证用户
             User user = validateUser(userId);
 
@@ -141,7 +146,7 @@ public class SeatServiceImpl implements SeatService {
             SeatReservation reservation = createReservation(user, request, time);
 
             log.info("座位预约成功: user={}, seat={}, date={} {}-{}",
-                    user.getUsername(), request.getSeatNumber(), 
+                    user.getUsername(), request.getSeatNumber(),
                     time.date(), time.startTime(), time.endTime());
 
             notificationService.createNotification(user.getId(), "座位预约成功",
@@ -149,15 +154,15 @@ public class SeatServiceImpl implements SeatService {
                     "SEAT_RESERVATION", reservation.getId());
 
             return convertToResponse(reservation);
-        });
+        }));
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public void cancelReservation(Long userId, Long reservationId) {
         String lockKey = "seat:cancel:" + reservationId;
 
-        lockTemplate.executeWithLock(lockKey, () -> {
+        // FIXED: 同 reserveSeat，事务边界收紧到锁内部，避免锁释放后状态尚未提交而被并发请求覆盖。
+        lockTemplate.executeWithLock(lockKey, () -> transactionTemplate.execute(status -> {
             SeatReservation reservation = seatReservationMapper.selectById(reservationId);
             if (reservation == null || reservation.getDeleted() == 1) {
                 throw new ResourceNotFoundException(ErrorCode.SEAT_RESERVATION_NOT_FOUND, "预约记录不存在");
@@ -165,7 +170,7 @@ public class SeatServiceImpl implements SeatService {
             if (!reservation.getUserId().equals(userId)) {
                 throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此预约记录");
             }
-            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) { 
+            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) {
                 throw new BusinessException(ErrorCode.SEAT_RESERVATION_CONFLICT, "只能取消待使用的预约");
             }
 
@@ -177,20 +182,21 @@ public class SeatServiceImpl implements SeatService {
                         "预约开始前" + cancelBeforeHours + "小时内无法取消");
             }
 
-            reservation.setStatus(Constants.ReservationStatus.CANCELLED); 
+            reservation.setStatus(Constants.ReservationStatus.CANCELLED);
             reservation.setCancelReason("用户主动取消");
             seatReservationMapper.updateById(reservation);
 
             log.info("座位预约取消成功: userId={}, reservationId={}", userId, reservationId);
-        });
+            return null;
+        }));
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeatReservationResponse checkIn(Long userId, Long reservationId) {
         String lockKey = "seat:checkin:" + reservationId;
-        
-        return lockTemplate.executeWithLock(lockKey, () -> {
+
+        // FIXED: 同 reserveSeat，事务边界收紧到锁内部，避免签到状态未提交时并发重复签到导致积分被重复发放。
+        return lockTemplate.executeWithLock(lockKey, () -> transactionTemplate.execute(status -> {
             SeatReservation reservation = seatReservationMapper.selectById(reservationId);
             if (reservation == null || reservation.getDeleted() == 1) {
                 throw new ResourceNotFoundException(ErrorCode.SEAT_RESERVATION_NOT_FOUND, "预约记录不存在");
@@ -198,7 +204,7 @@ public class SeatServiceImpl implements SeatService {
             if (!reservation.getUserId().equals(userId)) {
                 throw new ForbiddenException(ErrorCode.INSUFFICIENT_PERMISSION, "无权操作此预约记录");
             }
-            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) { 
+            if (!Constants.ReservationStatus.PENDING.equals(reservation.getStatus())) {
                 throw new BusinessException(ErrorCode.SEAT_RESERVATION_CONFLICT, "预约状态异常，无法签到");
             }
 
@@ -211,14 +217,14 @@ public class SeatServiceImpl implements SeatService {
                 throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "签到时间未到，请在预约开始前15分钟内签到");
             }
             if (now.isAfter(reservationStart.plusMinutes(30))) {
-                reservation.setStatus(Constants.ReservationStatus.VIOLATED); 
+                reservation.setStatus(Constants.ReservationStatus.VIOLATED);
                 seatReservationMapper.updateById(reservation);
                 // 增加用户违约次数并检查封禁
                 incrementUserViolation(userId);
                 throw new BusinessException(ErrorCode.SEAT_CHECK_IN_EXPIRED, "已超过签到时间，预约已失效");
             }
 
-            reservation.setStatus(Constants.ReservationStatus.CHECKED_IN); 
+            reservation.setStatus(Constants.ReservationStatus.CHECKED_IN);
             reservation.setCheckInTime(now);
             seatReservationMapper.updateById(reservation);
 
@@ -232,7 +238,7 @@ public class SeatServiceImpl implements SeatService {
                     "SEAT_CHECKIN", reservationId);
 
             return convertToResponse(reservation);
-        });
+        }));
     }
 
     @Override

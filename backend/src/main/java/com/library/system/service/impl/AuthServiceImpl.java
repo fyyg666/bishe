@@ -148,15 +148,48 @@ public class AuthServiceImpl implements AuthService {
 
     @Override
     public LoginResponse refreshToken(String refreshToken) {
-        // 验证refresh token
+        // 验证refresh token签名与有效期
         if (!jwtUtils.validateToken(refreshToken)) {
-            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效"); 
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效");
+        }
+
+        // FIXED: 校验Token类型必须为REFRESH。validateToken 仅校验签名与过期时间，不区分类型，
+        // 原实现允许将 Access Token 当作 Refresh Token 提交，从而把 2 小时的 Access Token
+        // 升级为 7 天的 Refresh Token，颠覆双Token机制的安全模型。
+        String tokenType = jwtUtils.getTokenType(refreshToken);
+        if (!Constants.Token.TOKEN_TYPE_REFRESH.equals(tokenType)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Token类型无效");
+        }
+
+        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
+
+        // FIXED: 校验Refresh Token是否已被加入黑名单（登出/轮换后不可复用）。
+        // 原实现仅向黑名单写入旧Token，但刷新流程从不读取黑名单，导致被窃取的Refresh Token
+        // 在整个有效期内可无限续期，账户禁用、改密等操作均无法吊销。
+        if (oldJti != null) {
+            String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
+            if (tokenBlacklistService.isBlacklisted(oldBlacklistKey)) {
+                throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已失效");
+            }
         }
 
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            throw new ResourceNotFoundException(ErrorCode.READER_NOT_FOUND, "用户不存在");
+        }
+
+        // FIXED: 刷新与登录一样需要校验账户状态。原实现跳过禁用/锁定校验，
+        // 管理员禁用账户后，持有Token的攻击者仍可通过刷新长期获取新Token。
+        if (Constants.UserStatus.DISABLED.equals(user.getStatus())) {
+            throw new ForbiddenException(ErrorCode.ACCOUNT_DISABLED, "账户已被禁用");
+        }
+        if (accountLockService.isLocked(user.getId())) {
+            throw new BusinessException(ErrorCode.ACCOUNT_LOCKED, "账户已被锁定");
+        }
+
         // 将旧Refresh Token加入黑名单（轮换）
-        String oldJti = jwtUtils.getJtiFromToken(refreshToken);
         if (oldJti != null) {
             String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
             long remainingTtl = getTokenRemainingTtl(refreshToken);
@@ -164,11 +197,6 @@ public class AuthServiceImpl implements AuthService {
                 tokenBlacklistService.addToBlacklist(oldBlacklistKey, remainingTtl);
                 log.info("Refresh Token轮换: 旧Token已加入黑名单, jti={}", oldJti);
             }
-        }
-
-        User user = userMapper.selectById(userId);
-        if (user == null) {
-            throw new ResourceNotFoundException(ErrorCode.READER_NOT_FOUND, "用户不存在");
         }
 
         // 使用数据库中的最新role和username生成新Token
@@ -309,12 +337,12 @@ public class AuthServiceImpl implements AuthService {
             throw new BusinessException(ErrorCode.AUTH_FAILED, "验证码不能为空");
         }
         String redisKey = CAPTCHA_REDIS_PREFIX + captchaKey;
-        String storedCode = redisTemplate.opsForValue().get(redisKey);
+        // FIXED: 使用 GETDEL 原子地读取并删除验证码。原实现先 GET 后 DELETE 两次独立调用，
+        // 并发登录请求可在两次调用之间同时读到同一验证码，导致一个验证码被复用于多次暴力破解。
+        String storedCode = redisTemplate.opsForValue().getAndDelete(redisKey);
         if (storedCode == null) {
             throw new BusinessException(ErrorCode.AUTH_FAILED, "验证码已过期，请重新获取");
         }
-        // 验证后立即删除（一次性使用）
-        redisTemplate.delete(redisKey);
         if (!storedCode.equals(captchaCode)) {
             throw new BusinessException(ErrorCode.AUTH_FAILED, "验证码错误");
         }

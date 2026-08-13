@@ -142,6 +142,18 @@ public class Z3950ServiceImpl implements Z3950Service {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(false);
+            // FIXED (XXE / CWE-611): 禁用 DOCTYPE 与外部实体。SRU 响应来自外部 Z39.50 源，
+            // 且 search() 中拼装的请求 URL 走明文 http（见 buildSruQuery 上游），网络路径上的
+            // MITM 或被入侵的源可注入带外部实体的 XML，从而读取服务器本地文件
+            // （如 application.yml 中的数据库密码 / JWT 密钥 / 私钥）并通过解析后的
+            // title/author/isbn 等字段回显给调用方，造成敏感信息泄露。disallow-doctype-decl
+            // 直接拒绝任何 DOCTYPE 声明——合法的 MARCXML/SRU 响应不含 DOCTYPE，
+            // 拒绝后由外层 catch 降级为空结果，既不崩溃也不泄露。
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
             DocumentBuilder builder = factory.newDocumentBuilder();
             Document doc = builder.parse(new ByteArrayInputStream(xmlResponse.getBytes(StandardCharsets.UTF_8)));
 
