@@ -266,6 +266,8 @@ class AuthServiceTest extends BaseTest {
             lenient().when(jwtUtils.getUsernameFromToken("valid-refresh")).thenReturn("testuser");
             lenient().when(jwtUtils.getRoleFromToken("valid-refresh")).thenReturn("READER");
             when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("valid-refresh")).thenReturn("REFRESH");
+            when(jwtUtils.getJtiFromToken("valid-refresh")).thenReturn("valid-jti");
             when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(1L);
             when(jwtUtils.generateAccessToken(1L, "testuser", "READER")).thenReturn("new-access-token");
             when(jwtUtils.generateRefreshToken(1L, "testuser")).thenReturn("new-refresh-token");
@@ -276,6 +278,46 @@ class AuthServiceTest extends BaseTest {
             assertNotNull(response);
             assertEquals("new-access-token", response.getAccessToken());
             assertEquals("new-refresh-token", response.getRefreshToken());
+        }
+
+        @Test
+        @DisplayName("refreshToken - Access Token类型应被拒绝（类型混淆防护）")
+        void refreshToken_withAccessTokenType_shouldThrow() {
+            when(jwtUtils.validateToken("access-as-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("access-as-refresh")).thenReturn("ACCESS");
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("access-as-refresh"));
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
+        }
+
+        @Test
+        @DisplayName("refreshToken - 已吊销(黑名单)的Refresh Token应被拒绝（重放防护）")
+        void refreshToken_blacklisted_shouldThrow() {
+            when(jwtUtils.validateToken("revoked-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("revoked-refresh")).thenReturn("REFRESH");
+            when(jwtUtils.getUserIdFromToken("revoked-refresh")).thenReturn(1L);
+            when(jwtUtils.getJtiFromToken("revoked-refresh")).thenReturn("revoked-jti");
+            when(tokenBlacklistService.isBlacklisted("blacklist:revoked-jti")).thenReturn(true);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("revoked-refresh"));
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
+        }
+
+        @Test
+        @DisplayName("refreshToken - 被禁用账户应被拒绝")
+        void refreshToken_userDisabled_shouldThrow() {
+            testUser.setStatus("DISABLED");
+            when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("valid-refresh")).thenReturn("REFRESH");
+            when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(1L);
+            when(jwtUtils.getJtiFromToken("valid-refresh")).thenReturn("valid-jti");
+            when(userMapper.selectById(1L)).thenReturn(testUser);
+
+            assertThrows(BusinessException.class,
+                    () -> authService.refreshToken("valid-refresh"));
+            verify(jwtUtils, never()).generateAccessToken(anyLong(), anyString(), anyString());
         }
 
         @Test
@@ -291,7 +333,10 @@ class AuthServiceTest extends BaseTest {
         @DisplayName("refreshToken - 用户不存在抛异常")
         void refreshToken_userNotFound_shouldThrow() {
             when(jwtUtils.validateToken("valid-refresh")).thenReturn(true);
+            when(jwtUtils.getTokenType("valid-refresh")).thenReturn("REFRESH");
             when(jwtUtils.getUserIdFromToken("valid-refresh")).thenReturn(999L);
+            when(jwtUtils.getJtiFromToken("valid-refresh")).thenReturn("jti-999");
+            when(tokenBlacklistService.isBlacklisted(anyString())).thenReturn(false);
             when(userMapper.selectById(999L)).thenReturn(null);
 
             assertThrows(BusinessException.class,

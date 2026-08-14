@@ -25,6 +25,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import org.mockito.ArgumentCaptor;
+
 @DisplayName("StatisticsService 单元测试")
 class StatisticsServiceTest extends BaseTest {
 
@@ -143,6 +145,81 @@ class StatisticsServiceTest extends BaseTest {
             assertEquals(700L, result.getAvailableCopies());
             assertEquals(300L, result.getBorrowedCopies());
             assertEquals(15L, result.getCategories());
+        }
+
+        @Test
+        @DisplayName("getBookStatistics - SQL应使用正确的表名book而非sys_book")
+        void getBookStatistics_shouldUseCorrectTableName() {
+            // FIXED: 旧代码引用了不存在的表 sys_book，导致统计接口500。校验 SQL 使用 book 表。
+            when(jdbcTemplate.queryForMap(anyString())).thenReturn(new HashMap<>(Map.of(
+                    "total_books", 0L, "total_copies", 0L,
+                    "available_copies", 0L, "categories", 0L)));
+
+            statisticsService.getBookStatistics();
+
+            ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+            verify(jdbcTemplate).queryForMap(sqlCaptor.capture());
+            String sql = sqlCaptor.getValue();
+            assertTrue(sql.contains("FROM book"), "SQL应从 book 表查询，实际: " + sql);
+            assertFalse(sql.contains("sys_book"), "SQL不应引用 sys_book 表，实际: " + sql);
+        }
+
+        @Test
+        @DisplayName("getBookStatistics - SQL应使用正确的列名total_quantity和stock")
+        void getBookStatistics_shouldUseCorrectColumnNames() {
+            // FIXED: 旧代码引用了不存在的列 total_count / available_count，导致统计接口500。
+            when(jdbcTemplate.queryForMap(anyString())).thenReturn(new HashMap<>(Map.of(
+                    "total_books", 0L, "total_copies", 0L,
+                    "available_copies", 0L, "categories", 0L)));
+
+            statisticsService.getBookStatistics();
+
+            ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+            verify(jdbcTemplate).queryForMap(sqlCaptor.capture());
+            String sql = sqlCaptor.getValue();
+            assertTrue(sql.contains("total_quantity"), "SQL应使用 total_quantity 列，实际: " + sql);
+            assertTrue(sql.contains("stock"), "SQL应使用 stock 列，实际: " + sql);
+            assertFalse(sql.contains("total_count"), "SQL不应引用 total_count 列，实际: " + sql);
+            assertFalse(sql.contains("available_count"), "SQL不应引用 available_count 列，实际: " + sql);
+        }
+
+        @Test
+        @DisplayName("getBookStatistics - SUM应使用COALESCE避免NULL导致NPE")
+        void getBookStatistics_shouldUseCoalesceForNullSafety() {
+            // FIXED: 无图书数据时 SUM 返回 NULL，未用 COALESCE 会导致 ((Number) null).longValue() NPE。
+            when(jdbcTemplate.queryForMap(anyString())).thenReturn(new HashMap<>(Map.of(
+                    "total_books", 0L, "total_copies", 0L,
+                    "available_copies", 0L, "categories", 0L)));
+
+            statisticsService.getBookStatistics();
+
+            ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+            verify(jdbcTemplate).queryForMap(sqlCaptor.capture());
+            String sql = sqlCaptor.getValue();
+            assertTrue(sql.contains("COALESCE(SUM(total_quantity), 0)"),
+                    "SQL应对 SUM(total_quantity) 使用 COALESCE 防 NULL，实际: " + sql);
+            assertTrue(sql.contains("COALESCE(SUM(stock), 0)"),
+                    "SQL应对 SUM(stock) 使用 COALESCE 防 NULL，实际: " + sql);
+        }
+
+        @Test
+        @DisplayName("getBookStatistics - 无数据时SUM返回0不应NPE")
+        void getBookStatistics_whenNoData_shouldNotThrowNPE() {
+            // 模拟 COALESCE 生效后数据库返回 0（而非 NULL）
+            Map<String, Object> emptyResult = new HashMap<>();
+            emptyResult.put("total_books", 0L);
+            emptyResult.put("total_copies", 0L);
+            emptyResult.put("available_copies", 0L);
+            emptyResult.put("categories", 0L);
+            when(jdbcTemplate.queryForMap(anyString())).thenReturn(emptyResult);
+
+            StatisticsResponse.BookStatistics result = statisticsService.getBookStatistics();
+
+            assertEquals(0L, result.getTotalBooks());
+            assertEquals(0L, result.getTotalCopies());
+            assertEquals(0L, result.getAvailableCopies());
+            assertEquals(0L, result.getBorrowedCopies());
+            assertEquals(0L, result.getCategories());
         }
     }
 

@@ -26,6 +26,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -54,6 +55,7 @@ public class SeatServiceImpl implements SeatService {
     private final NotificationService notificationService;
     private final ReadingRoomMapper readingRoomMapper;
     private final SysConfigService sysConfigService;
+    private final TransactionTemplate transactionTemplate;
 
     // 时间格式化器
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm");
@@ -116,15 +118,18 @@ public class SeatServiceImpl implements SeatService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeatReservationResponse reserveSeat(Long userId, SeatReservationRequest request) {
         // 座位号归一化：转大写（兼容 a05 → A05 等变体，但不处理横线因为数据库存储带横线的格式如 A-01）
         if (request.getSeatNumber() != null) {
             request.setSeatNumber(request.getSeatNumber().toUpperCase());
         }
         String lockKey = "seat:reserve:" + request.getSeatNumber() + ":" + request.getReservationDate();
-        
-        return lockTemplate.executeWithLock(lockKey, () -> {
+
+        // FIXED: 事务在锁内开启并提交（transactionTemplate.execute 在返回前完成提交），
+        //   锁的释放发生在 executeWithLock 的 finally（即提交之后）。
+        //   原先 @Transactional 在方法级、锁在方法内获取，锁先于事务提交释放，
+        //   导致并发预约都读到未提交的 INSERT 通过冲突检查，造成同一座位同一时段被双重预约。
+        return lockTemplate.executeWithLock(lockKey, () -> transactionTemplate.execute(status -> {
             // 验证用户
             User user = validateUser(userId);
 
@@ -141,7 +146,7 @@ public class SeatServiceImpl implements SeatService {
             SeatReservation reservation = createReservation(user, request, time);
 
             log.info("座位预约成功: user={}, seat={}, date={} {}-{}",
-                    user.getUsername(), request.getSeatNumber(), 
+                    user.getUsername(), request.getSeatNumber(),
                     time.date(), time.startTime(), time.endTime());
 
             notificationService.createNotification(user.getId(), "座位预约成功",
@@ -149,7 +154,7 @@ public class SeatServiceImpl implements SeatService {
                     "SEAT_RESERVATION", reservation.getId());
 
             return convertToResponse(reservation);
-        });
+        }));
     }
 
     @Override

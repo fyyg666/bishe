@@ -150,20 +150,22 @@ public class AuthServiceImpl implements AuthService {
     public LoginResponse refreshToken(String refreshToken) {
         // 验证refresh token
         if (!jwtUtils.validateToken(refreshToken)) {
-            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效"); 
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token无效");
+        }
+
+        // FIXED: 校验Token类型必须为REFRESH，防止Access Token被当作Refresh Token使用（类型混淆）
+        String tokenType = jwtUtils.getTokenType(refreshToken);
+        if (!Constants.Token.TOKEN_TYPE_REFRESH.equals(tokenType)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token类型无效");
         }
 
         Long userId = jwtUtils.getUserIdFromToken(refreshToken);
 
-        // 将旧Refresh Token加入黑名单（轮换）
+        // FIXED: 检查Refresh Token是否已被吊销，防止轮换后的旧Token被重放
         String oldJti = jwtUtils.getJtiFromToken(refreshToken);
-        if (oldJti != null) {
-            String oldBlacklistKey = Constants.Token.BLACKLIST_PREFIX + oldJti;
-            long remainingTtl = getTokenRemainingTtl(refreshToken);
-            if (remainingTtl > 0) {
-                tokenBlacklistService.addToBlacklist(oldBlacklistKey, remainingTtl);
-                log.info("Refresh Token轮换: 旧Token已加入黑名单, jti={}", oldJti);
-            }
+        String oldBlacklistKey = oldJti != null ? Constants.Token.BLACKLIST_PREFIX + oldJti : null;
+        if (oldBlacklistKey != null && tokenBlacklistService.isBlacklisted(oldBlacklistKey)) {
+            throw new UnauthorizedException(ErrorCode.REFRESH_TOKEN_INVALID, "Refresh Token已被吊销");
         }
 
         User user = userMapper.selectById(userId);
@@ -171,9 +173,23 @@ public class AuthServiceImpl implements AuthService {
             throw new ResourceNotFoundException(ErrorCode.READER_NOT_FOUND, "用户不存在");
         }
 
+        // FIXED: 禁用账户不得刷新Token，避免被禁用用户通过已有Refresh Token持续获取访问权限
+        if (Constants.UserStatus.DISABLED.equals(user.getStatus())) {
+            throw new ForbiddenException(ErrorCode.ACCOUNT_DISABLED, "账户已被禁用");
+        }
+
         // 使用数据库中的最新role和username生成新Token
         String username = user.getUsername();
         String role = user.getRole();
+
+        // 将旧Refresh Token加入黑名单（轮换），必须在签发新Token成功路径上执行
+        if (oldBlacklistKey != null) {
+            long remainingTtl = getTokenRemainingTtl(refreshToken);
+            if (remainingTtl > 0) {
+                tokenBlacklistService.addToBlacklist(oldBlacklistKey, remainingTtl);
+                log.info("Refresh Token轮换: 旧Token已加入黑名单, jti={}", oldJti);
+            }
+        }
 
         // 生成新Token
         String newAccessToken = jwtUtils.generateAccessToken(userId, username, role);

@@ -95,12 +95,14 @@ public class StatisticsServiceImpl implements StatisticsService {
     @Override
     public StatisticsResponse.BookStatistics getBookStatistics() {
         // FIXED: PERF-004 使用聚合查询替代全表加载
+        // FIXED: 表名/列名与实际 schema 对齐（book.total_quantity / book.stock），
+        //   并用 COALESCE 避免 SUM 在无数据时返回 NULL 导致 NPE
         String sql = "SELECT " +
             "  COUNT(*) as total_books, " +
-            "  SUM(total_count) as total_copies, " +
-            "  SUM(available_count) as available_copies, " +
+            "  COALESCE(SUM(total_quantity), 0) as total_copies, " +
+            "  COALESCE(SUM(stock), 0) as available_copies, " +
             "  COUNT(DISTINCT category_id) as categories " +
-            "FROM sys_book WHERE deleted = 0";
+            "FROM book WHERE deleted = 0";
 
         Map<String, Object> result = jdbcTemplate.queryForMap(sql);
 
@@ -273,8 +275,9 @@ public class StatisticsServiceImpl implements StatisticsService {
     @Override
     public List<Map<String, Object>> getCategoryDistribution() {
         // 使用SQL聚合查询替代全表加载，提升性能
+        // FIXED: 表名与实际 schema 对齐（book 而非 sys_book）
         String sql = "SELECT bc.id as category_id, bc.name as category_name, COUNT(b.id) as count " +
-            "FROM sys_book b LEFT JOIN book_category bc ON b.category_id = bc.id " +
+            "FROM book b LEFT JOIN book_category bc ON b.category_id = bc.id " +
             "WHERE b.deleted = 0 GROUP BY bc.id, bc.name ORDER BY count DESC";
         List<Map<String, Object>> distribution = jdbcTemplate.queryForList(sql);
 

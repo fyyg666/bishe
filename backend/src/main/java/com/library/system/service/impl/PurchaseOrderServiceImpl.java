@@ -182,7 +182,12 @@ public class PurchaseOrderServiceImpl implements PurchaseOrderService {
         }
 
         item.setReceivedQuantity(item.getReceivedQuantity() + receivedQty);
-        purchaseOrderItemMapper.updateById(item);
+        // FIXED: 校验 updateById 返回值。明细带 @Version 乐观锁，并发收货时版本号不匹配会返回 0，
+        //   原先忽略返回值会导致已收数量被静默丢失（订单永远停留在部分收货）。
+        int itemUpdated = purchaseOrderItemMapper.updateById(item);
+        if (itemUpdated == 0) {
+            throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "收货数量已变更，请刷新后重试");
+        }
 
         List<PurchaseOrderItem> allItems = purchaseOrderItemMapper.selectList(
                 new LambdaQueryWrapper<PurchaseOrderItem>().eq(PurchaseOrderItem::getOrderId, orderId));

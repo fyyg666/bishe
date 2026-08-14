@@ -18,6 +18,8 @@ import com.library.system.mapper.SeatReservationMapper;
 import com.library.system.mapper.UserMapper;
 import com.library.system.service.impl.SeatServiceImpl;
 import com.library.system.template.DistributedLockTemplate;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -62,6 +64,9 @@ class SeatServiceTest extends BaseTest {
 
     @Mock
     private SysConfigService sysConfigService;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
 
     @Mock
     private SeatReservationService seatReservationService;
@@ -110,6 +115,11 @@ class SeatServiceTest extends BaseTest {
                     Supplier<?> supplier = invocation.getArgument(1);
                     return supplier.get();
                 });
+        // 通用 mock：让 transactionTemplate 实际执行回调（模拟事务在锁内提交）
+        lenient().when(transactionTemplate.execute(any())).thenAnswer(invocation -> {
+            TransactionCallback<?> callback = invocation.getArgument(0);
+            return callback.doInTransaction(null);
+        });
     }
 
     @Nested
@@ -202,11 +212,17 @@ class SeatServiceTest extends BaseTest {
         @Test
         @DisplayName("预约座位成功")
         void reserveSeat_success() {
+            Seat seat = new Seat();
+            seat.setId(1L);
+            seat.setSeatNumber("A01");
+            seat.setRoomId(10L);
+            seat.setDeleted(0);
             when(userMapper.selectById(1L)).thenReturn(testUser);
+            when(seatMapper.selectOne(any())).thenReturn(seat);
             when(seatReservationMapper.countConflictingReservations(
                     anyString(), any(LocalDate.class), any(LocalTime.class), any(LocalTime.class)))
                     .thenReturn(0);
-            when(seatReservationMapper.selectByUserAndDate(anyLong(), any(LocalDate.class)))
+            lenient().when(seatReservationMapper.selectByUserAndDate(anyLong(), any(LocalDate.class)))
                     .thenReturn(Collections.emptyList());
             when(seatReservationMapper.insert(any(SeatReservation.class))).thenReturn(1);
 

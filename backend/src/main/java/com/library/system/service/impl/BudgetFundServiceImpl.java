@@ -88,18 +88,23 @@ public class BudgetFundServiceImpl implements BudgetFundService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public BudgetFundResponse allocateToOrder(Long fundId, Long orderId, BigDecimal amount) {
+        if (amount == null || amount.signum() <= 0) {
+            throw new BusinessException(ErrorCode.PARAMETER_ERROR, "分配金额必须大于0");
+        }
         BudgetFund fund = budgetFundMapper.selectById(fundId);
         if (fund == null || fund.getDeleted() == 1) {
             throw new ResourceNotFoundException(ErrorCode.BUDGET_FUND_NOT_FOUND, "预算资金不存在");
         }
-        BigDecimal remaining = fund.getTotalAmount().subtract(fund.getUsedAmount());
-        if (remaining.compareTo(amount) < 0) {
+        // FIXED: 用原子条件 UPDATE 替代 read-check-write，避免并发下丢失更新/超额分配（双花）
+        int updated = budgetFundMapper.allocateAmount(fundId, amount);
+        if (updated == 0) {
+            BigDecimal usedAmount = fund.getUsedAmount() != null ? fund.getUsedAmount() : BigDecimal.ZERO;
+            BigDecimal remaining = fund.getTotalAmount().subtract(usedAmount);
             throw new BusinessException(ErrorCode.BUDGET_INSUFFICIENT_BALANCE, "预算余额不足，剩余: " + remaining);
         }
-        fund.setUsedAmount(fund.getUsedAmount().add(amount));
-        budgetFundMapper.updateById(fund);
+        BudgetFund updatedFund = budgetFundMapper.selectById(fundId);
         log.info("预算分配成功: fundId={}, orderId={}, amount={}", fundId, orderId, amount);
-        return convertToResponse(fund);
+        return convertToResponse(updatedFund);
     }
 
     private BudgetFundResponse convertToResponse(BudgetFund fund) {
