@@ -1,6 +1,7 @@
 package com.library.system.service;
 
 import com.library.system.base.BaseTest;
+import com.library.system.common.Constants;
 import com.library.system.dto.LoginRequest;
 import com.library.system.dto.RegisterRequest;
 import com.library.system.dto.LoginResponse;
@@ -18,6 +19,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+
+import java.time.LocalDateTime;
 
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -75,7 +78,7 @@ class AuthServiceTest extends BaseTest {
         loginRequest.setCaptchaKey("test-captcha-key");
         loginRequest.setCaptchaCode("1234");
 
-        // 注册请求
+        // 注册请求 — FIXED: SEC-HIGH 注册接口现已强制校验验证码，注册请求须携带验证码
         registerRequest = new RegisterRequest();
         registerRequest.setUsername("newuser");
         registerRequest.setPassword("Pass@1234");
@@ -83,6 +86,8 @@ class AuthServiceTest extends BaseTest {
         registerRequest.setRealName("新用户");
         registerRequest.setPhone("13800138000");
         registerRequest.setEmail("new@test.com");
+        registerRequest.setCaptchaKey("captcha-key");
+        registerRequest.setCaptchaCode("1234");
     }
 
     @Nested
@@ -180,8 +185,8 @@ class AuthServiceTest extends BaseTest {
     class RegisterTests {
 
         @Test
-        @DisplayName("正常注册 - 应创建用户并返回信息")
-        void register_success_shouldCreateUser() {
+        @DisplayName("正常注册 - 应创建用户并消费验证码")
+        void register_success_shouldCreateUserAndConsumeCaptcha() {
             when(userMapper.selectCount(any())).thenReturn(0L);
             when(passwordEncoder.encode("Pass@1234")).thenReturn("encoded-new-password");
             when(userMapper.insert(any(User.class))).thenReturn(1);
@@ -198,14 +203,56 @@ class AuthServiceTest extends BaseTest {
             assertEquals("encoded-new-password", savedUser.getPassword());
             assertEquals("READER", savedUser.getRole());
             assertEquals(100, savedUser.getCreditScore());
+            // FIXED: SEC-HIGH 注册验证码校验 — 验证码必须一次性消费（用后即删）
+            verify(redisTemplate).delete("captcha:captcha-key");
         }
 
         @Test
-        @DisplayName("用户名已存在 - 应抛出异常")
+        @DisplayName("用户名已存在 - 应抛出用户名已存在异常（验证通过后命中重复校验）")
         void register_withDuplicateUsername_shouldThrowException() {
             when(userMapper.selectCount(any())).thenReturn(1L);
 
-            assertThrows(BusinessException.class, () -> authService.register(registerRequest));
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("用户名已存在"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码为空 - 应抛出异常且不创建用户")
+        void register_withMissingCaptcha_shouldThrowAndNotCreateUser() {
+            registerRequest.setCaptchaKey(null);
+            registerRequest.setCaptchaCode(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码不能为空"));
+            verify(userMapper, never()).insert(any());
+            verify(redisTemplate, never()).delete(anyString());
+        }
+
+        @Test
+        @DisplayName("验证码已过期 - 应抛出异常且不创建用户")
+        void register_withExpiredCaptcha_shouldThrow() {
+            // 覆盖 setUp 中的 lenient(anyString)->"1234" 桩，模拟验证码已过期
+            when(redisTemplate.opsForValue().get(anyString())).thenReturn(null);
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码已过期"));
+            verify(userMapper, never()).insert(any());
+        }
+
+        @Test
+        @DisplayName("验证码错误 - 应抛出异常且一次性消费验证码")
+        void register_withWrongCaptcha_shouldThrowAndConsumeCaptcha() {
+            registerRequest.setCaptchaCode("9999");
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> authService.register(registerRequest));
+            assertTrue(ex.getMessage().contains("验证码错误"));
+            // 错误时也应删除验证码，防止暴力枚举
+            verify(redisTemplate).delete("captcha:captcha-key");
             verify(userMapper, never()).insert(any());
         }
     }
@@ -307,6 +354,36 @@ class AuthServiceTest extends BaseTest {
         @DisplayName("logout - 不应抛出异常")
         void logout_shouldNotThrow() {
             assertDoesNotThrow(() -> authService.logout("some-token"));
+        }
+
+        @Test
+        @DisplayName("logout - 应以 JTI 为 key 加入黑名单（与 JwtFilter 保持一致，而非原始 token）")
+        void logout_shouldBlacklistByJti_notByRawToken() {
+            // FIXED: CRITICAL-BUG — 统一使用 JTI 作为黑名单 key，与 JwtFilter 一致
+            // 历史实现用原始 token 作为 key，导致黑名单永远匹配不上，登出形同虚设
+            String token = "logout-token";
+            String jti = "jti-uuid-abc";
+            when(jwtUtils.getJtiFromToken(token)).thenReturn(jti);
+            when(jwtUtils.getExpirationDateFromToken(token)).thenReturn(
+                    LocalDateTime.now().plusHours(1));
+
+            authService.logout(token);
+
+            // 关键回归断言：黑名单 key 必须是 "blacklist:" + jti，而不是 "blacklist:" + 原始 token
+            verify(tokenBlacklistService)
+                    .addToBlacklist(eq(Constants.Token.BLACKLIST_PREFIX + jti), anyLong());
+            verify(tokenBlacklistService, never())
+                    .addToBlacklist(eq(Constants.Token.BLACKLIST_PREFIX + token), anyLong());
+        }
+
+        @Test
+        @DisplayName("logout - JTI 提取失败时不加入黑名单")
+        void logout_whenJtiNull_shouldNotBlacklist() {
+            when(jwtUtils.getJtiFromToken("bad-token")).thenReturn(null);
+
+            authService.logout("bad-token");
+
+            verify(tokenBlacklistService, never()).addToBlacklist(anyString(), anyLong());
         }
     }
 

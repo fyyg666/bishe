@@ -44,3 +44,20 @@ it('should restore token from sessionStorage on module load', async () => {
   const auth = await import('@/utils/auth')
   expect(auth.getToken()).toBe('restored-token')
 })
+
+it('should restore refresh token from sessionStorage on module load', async () => {
+  // FIXED: HIGH-5 — refreshToken 须持久化到 sessionStorage，页面刷新后应能恢复
+  sessionStorage.setItem('refresh_token', 'stored-refresh-token')
+  const auth = await import('@/utils/auth')
+  expect(auth.getRefreshToken()).toBe('stored-refresh-token')
+})
+
+it('clearToken - should remove refresh_token from sessionStorage (not only in-memory)', async () => {
+  // FIXED: HIGH-5 — 登出/清空时须同步清理 sessionStorage 中的 refresh_token，避免残留可被复用
+  const auth = await import('@/utils/auth')
+  auth.setToken('access-val', 'refresh-val')
+  expect(sessionStorage.getItem('refresh_token')).toBe('refresh-val')
+  auth.clearToken()
+  expect(sessionStorage.getItem('refresh_token')).toBeNull()
+  expect(auth.getRefreshToken()).toBeNull()
+})
